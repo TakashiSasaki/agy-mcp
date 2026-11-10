@@ -146,3 +146,25 @@ func TestDirsIncludeMissingCwdNeverMatches(t *testing.T) {
 		t.Fatal("dirsInclude reported a match for a cwd that does not exist")
 	}
 }
+
+// TestNormalizeRequestRejectsEmptyCwd verifies that normalizeRequest fails closed
+// when Cwd is omitted, empty, or whitespace-only.
+func TestNormalizeRequestRejectsEmptyCwd(t *testing.T) {
+	m := &Manager{}
+	cases := []struct {
+		name string
+		cwd  string
+	}{
+		{name: "empty", cwd: ""},
+		{name: "spaces", cwd: "   "},
+		{name: "tabs and newlines", cwd: "\t\n  "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := m.normalizeRequest(StartRequest{Prompt: "hello", Cwd: tc.cwd})
+			if err == nil {
+				t.Fatalf("normalizeRequest with Cwd=%q should have failed", tc.cwd)
+			}
+		})
+	}
+}

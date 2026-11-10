@@ -16,7 +16,7 @@ func startJob(t *testing.T, cs *mcp.ClientSession) string {
 	t.Helper()
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      "agy_run",
-		Arguments: map[string]any{"prompt": "review"},
+		Arguments: map[string]any{"prompt": "review", "cwd": t.TempDir()},
 	})
 	if err != nil || res.IsError {
 		t.Fatalf("agy_run: err=%v res=%+v", err, res)

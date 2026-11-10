@@ -134,7 +134,7 @@ func TestAgyRunSyncCompletesInline(t *testing.T) {
 
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      "agy_run_sync",
-		Arguments: map[string]any{"prompt": "review", "wait": "30s"},
+		Arguments: map[string]any{"prompt": "review", "wait": "30s", "cwd": t.TempDir()},
 	})
 	if err != nil || res.IsError {
 		t.Fatalf("agy_run_sync: err=%v res=%+v", err, res)
@@ -163,7 +163,7 @@ func TestAgyRunSyncRejectsInvalidWait(t *testing.T) {
 	for _, wait := range []string{"nope", "-1s", "0"} {
 		res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 			Name:      "agy_run_sync",
-			Arguments: map[string]any{"prompt": "review", "wait": wait},
+			Arguments: map[string]any{"prompt": "review", "wait": wait, "cwd": t.TempDir()},
 		})
 		if err == nil && !res.IsError {
 			t.Errorf("wait %q: expected an error, got %+v", wait, res.StructuredContent)
@@ -180,7 +180,7 @@ func TestAgyRunSyncOverrunReturnsJobID(t *testing.T) {
 
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      "agy_run_sync",
-		Arguments: map[string]any{"prompt": "review", "wait": "100ms"},
+		Arguments: map[string]any{"prompt": "review", "wait": "100ms", "cwd": t.TempDir()},
 	})
 	if err != nil || res.IsError {
 		t.Fatalf("agy_run_sync: err=%v res=%+v", err, res)
@@ -247,7 +247,7 @@ func TestAgyRunSyncSendsProgress(t *testing.T) {
 
 	params := &mcp.CallToolParams{
 		Name:      "agy_run_sync",
-		Arguments: map[string]any{"prompt": "review", "wait": "30s"},
+		Arguments: map[string]any{"prompt": "review", "wait": "30s", "cwd": t.TempDir()},
 	}
 	params.SetProgressToken("tok-7")
 	res, err := cs.CallTool(t.Context(), params)
@@ -271,7 +271,7 @@ func TestAgyRunSyncClientCancelKeepsJobAlive(t *testing.T) {
 	go func() {
 		_, err := cs.CallTool(ctx, &mcp.CallToolParams{
 			Name:      "agy_run_sync",
-			Arguments: map[string]any{"prompt": "review", "wait": "30s"},
+			Arguments: map[string]any{"prompt": "review", "wait": "30s", "cwd": t.TempDir()},
 		})
 		done <- err
 	}()
@@ -323,7 +323,7 @@ func TestAgyRunSyncReturnsConversationID(t *testing.T) {
 
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      "agy_run_sync",
-		Arguments: map[string]any{"prompt": "review", "wait": "30s"},
+		Arguments: map[string]any{"prompt": "review", "wait": "30s", "cwd": t.TempDir()},
 	})
 	if err != nil || res.IsError {
 		t.Fatalf("agy_run_sync: err=%v res=%+v", err, res)
@@ -391,7 +391,7 @@ func TestAgyRunSyncDoesNotPayTheConversationIDBudget(t *testing.T) {
 	start := time.Now()
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      "agy_run_sync",
-		Arguments: map[string]any{"prompt": "review", "wait": "100ms"},
+		Arguments: map[string]any{"prompt": "review", "wait": "100ms", "cwd": t.TempDir()},
 	})
 	elapsed := time.Since(start)
 	if err != nil || res.IsError {
@@ -431,7 +431,7 @@ func TestAgyRunSyncReportsFullUsage(t *testing.T) {
 
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      "agy_run_sync",
-		Arguments: map[string]any{"prompt": "review", "wait": "30s"},
+		Arguments: map[string]any{"prompt": "review", "wait": "30s", "cwd": t.TempDir()},
 	})
 	if err != nil || res.IsError {
 		t.Fatalf("agy_run_sync: err=%v res=%+v", err, res)
@@ -457,7 +457,7 @@ func TestAgyRunSyncReportsFullUsage(t *testing.T) {
 func TestRunSyncSummaryDoesNotCollect(t *testing.T) {
 	mgr, _ := newTestManager(t, testutil.FakeAgy{Stdout: "ANSWER"})
 	cs := connect(t, mgr, nil)
-	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: toolAgyRunSync, Arguments: map[string]any{"prompt": "task", "wait": "10s", "include_result": false}})
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: toolAgyRunSync, Arguments: map[string]any{"prompt": "task", "wait": "10s", "include_result": false, "cwd": t.TempDir()}})
 	if err != nil || res.IsError {
 		t.Fatalf("sync: %+v %v", res, err)
 	}

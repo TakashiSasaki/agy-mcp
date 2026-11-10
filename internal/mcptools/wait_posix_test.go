@@ -18,7 +18,7 @@ func TestAgyWaitReturnsResult(t *testing.T) {
 
 	runRes, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      "agy_run",
-		Arguments: map[string]any{"prompt": "review"},
+		Arguments: map[string]any{"prompt": "review", "cwd": t.TempDir()},
 	})
 	if err != nil || runRes.IsError {
 		t.Fatalf("agy_run: err=%v res=%+v", err, runRes)
@@ -71,7 +71,7 @@ func TestAgyWaitInvalidWait(t *testing.T) {
 
 	runRes, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      "agy_run",
-		Arguments: map[string]any{"prompt": "review"},
+		Arguments: map[string]any{"prompt": "review", "cwd": t.TempDir()},
 	})
 	if err != nil || runRes.IsError {
 		t.Fatalf("agy_run: err=%v res=%+v", err, runRes)
@@ -129,7 +129,7 @@ func TestAgyWaitOverrunReturnsNote(t *testing.T) {
 
 	runRes, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      "agy_run",
-		Arguments: map[string]any{"prompt": "review"},
+		Arguments: map[string]any{"prompt": "review", "cwd": t.TempDir()},
 	})
 	if err != nil || runRes.IsError {
 		t.Fatalf("agy_run: err=%v res=%+v", err, runRes)
@@ -168,7 +168,7 @@ func TestAgyWaitSendsProgress(t *testing.T) {
 
 	runRes, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      "agy_run",
-		Arguments: map[string]any{"prompt": "review"},
+		Arguments: map[string]any{"prompt": "review", "cwd": t.TempDir()},
 	})
 	if err != nil || runRes.IsError {
 		t.Fatalf("agy_run: err=%v res=%+v", err, runRes)

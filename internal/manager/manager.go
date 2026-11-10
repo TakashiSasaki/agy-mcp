@@ -568,17 +568,9 @@ func (m *Manager) normalizeRequest(req StartRequest) (StartRequest, error) {
 	if !utf8.ValidString(req.TaskLabel) || utf8.RuneCountInString(req.TaskLabel) > 128 || strings.IndexFunc(req.TaskLabel, unicode.IsControl) >= 0 {
 		return StartRequest{}, fmt.Errorf("task_label must contain at most 128 characters and no control characters")
 	}
-	cwd := req.Cwd
+	cwd := strings.TrimSpace(req.Cwd)
 	if cwd == "" {
-		wd, err := os.Getwd()
-		if err != nil {
-			// An empty cwd would run agy in whatever directory this process
-			// inherited, and would be persisted as the job's cwd. Fail instead.
-			// (The cwd itself has no bearing on serialization: conversation locking
-			// uses only a resolved conversation id.)
-			return StartRequest{}, fmt.Errorf("determine working directory: %w", err)
-		}
-		cwd = wd
+		return StartRequest{}, fmt.Errorf("working directory (cwd) is required and cannot be empty")
 	}
 	// Canonicalize the cwd once so the gate key, cache lookups, cmd.Dir, and
 	// persisted meta all share one spelling (see normalizeCwd). Report the

@@ -126,13 +126,13 @@ func TestRunResultsCarryQuota(t *testing.T) {
 	}
 
 	// Empty cache and background probing off (interval 0): quota is absent.
-	first := call("agy_run_sync", map[string]any{"prompt": "x", "wait": "30s"})
+	first := call("agy_run_sync", map[string]any{"prompt": "x", "wait": "30s", "cwd": t.TempDir()})
 	if _, present := first["quota"]; present {
 		t.Fatalf("quota present without a snapshot: %v", first["quota"])
 	}
 
 	call("agy_usage", nil)
-	sync := call("agy_run_sync", map[string]any{"prompt": "x", "wait": "30s"})
+	sync := call("agy_run_sync", map[string]any{"prompt": "x", "wait": "30s", "cwd": t.TempDir()})
 	if !hasQuota(sync) {
 		t.Fatalf("agy_run_sync result lacks quota: %v", sync)
 	}
@@ -143,7 +143,7 @@ func TestRunResultsCarryQuota(t *testing.T) {
 	if !hasQuota(call("agy_wait", map[string]any{"job_id": id, "wait": "30s"})) {
 		t.Fatal("agy_wait result lacks quota")
 	}
-	run := call("agy_run", map[string]any{"prompt": "x"})
+	run := call("agy_run", map[string]any{"prompt": "x", "cwd": t.TempDir()})
 	if !hasQuota(run) {
 		t.Fatal("agy_run result lacks quota")
 	}
@@ -159,7 +159,7 @@ func TestOptionalRunRefusedOverMCP(t *testing.T) {
 	if res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "agy_usage"}); err != nil || res.IsError {
 		t.Fatalf("agy_usage: err=%v res=%+v", err, res)
 	}
-	args := map[string]any{"prompt": "review", "model": geminiTestModel, "priority": "optional", "wait": "30s"}
+	args := map[string]any{"prompt": "review", "model": geminiTestModel, "priority": "optional", "wait": "30s", "cwd": t.TempDir()}
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "agy_run_sync", Arguments: args})
 	if err != nil {
 		t.Fatal(err)
@@ -199,9 +199,9 @@ func TestOptionalRunUnmappedModelRuns(t *testing.T) {
 		args       map[string]any
 		wantSubstr string
 	}{
-		{map[string]any{"prompt": "x", "model": "unknown-model-x", "priority": "optional", "wait": "30s"}, "unknown"},
-		{map[string]any{"prompt": "x", "model": "claude-x", "priority": "optional", "wait": "30s"}, "unknown"},
-		{map[string]any{"prompt": "x", "priority": "optional", "wait": "30s"}, "unpinned"},
+		{map[string]any{"prompt": "x", "model": "unknown-model-x", "priority": "optional", "wait": "30s", "cwd": t.TempDir()}, "unknown"},
+		{map[string]any{"prompt": "x", "model": "claude-x", "priority": "optional", "wait": "30s", "cwd": t.TempDir()}, "unknown"},
+		{map[string]any{"prompt": "x", "priority": "optional", "wait": "30s", "cwd": t.TempDir()}, "unpinned"},
 	} {
 		res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "agy_run_sync", Arguments: tc.args})
 		if err != nil {
@@ -227,14 +227,14 @@ func TestOptionalRunUnmappedModelRuns(t *testing.T) {
 	// A mapped non-Gemini model in an OK group ("Claude and GPT Models" at 100%)
 	// is allowed under priority optional.
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "agy_run_sync",
-		Arguments: map[string]any{"prompt": "x", "model": "claude-sonnet-5-5-low", "priority": "optional", "wait": "30s"}})
+		Arguments: map[string]any{"prompt": "x", "model": "claude-sonnet-5-5-low", "priority": "optional", "wait": "30s", "cwd": t.TempDir()}})
 	if err != nil || res.IsError {
 		t.Fatalf("optional run on mapped OK Claude model: err=%v res=%+v", err, res)
 	}
 
 	// Normal priority on an unknown model retains documented behavior and runs.
 	res, err = cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "agy_run_sync",
-		Arguments: map[string]any{"prompt": "x", "model": "unknown-model-x", "priority": "normal", "wait": "30s"}})
+		Arguments: map[string]any{"prompt": "x", "model": "unknown-model-x", "priority": "normal", "wait": "30s", "cwd": t.TempDir()}})
 	if err != nil || res.IsError {
 		t.Fatalf("normal run on unknown model: err=%v res=%+v", err, res)
 	}

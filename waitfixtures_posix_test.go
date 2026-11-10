@@ -49,7 +49,7 @@ func startRunningJobForWait(t *testing.T, sleep time.Duration, convLabel string,
 		ConversationCacheFile: cachePath}
 	mgr := manager.New(c)
 
-	job, err := mgr.StartJob(manager.StartRequest{Prompt: "review"})
+	job, err := mgr.StartJob(manager.StartRequest{Prompt: "review", Cwd: cwd})
 	if err != nil {
 		t.Fatal(err)
 	}

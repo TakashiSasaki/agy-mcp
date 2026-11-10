@@ -28,7 +28,7 @@ func TestStartJobPersistsMetaAndSpawns(t *testing.T) {
 		withCacheFile:  true,
 	})
 
-	job, err := m.StartJob(StartRequest{Prompt: "review main.go", Model: "gemini-3.1-pro-high", TaskLabel: "  API review  "})
+	job, err := m.StartJob(StartRequest{Prompt: "review main.go", Model: "gemini-3.1-pro-high", TaskLabel: "  API review  ", Cwd: t.TempDir()})
 	if err != nil {
 		t.Fatalf("StartJob: %v", err)
 	}
@@ -610,7 +610,7 @@ func TestStartJobReducesModelRowToID(t *testing.T) {
 				withCacheFile:  true,
 			})
 
-			job, err := m.StartJob(StartRequest{Prompt: "x", Model: tc.requestModel, Effort: tc.requestEffort})
+			job, err := m.StartJob(StartRequest{Prompt: "x", Model: tc.requestModel, Effort: tc.requestEffort, Cwd: t.TempDir()})
 			if err != nil {
 				t.Fatalf("StartJob: %v", err)
 			}

@@ -184,7 +184,7 @@ func TestAgyRunReportsFreshConversationIDWithinBudget(t *testing.T) {
 
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      "agy_run",
-		Arguments: map[string]any{"prompt": "review"},
+		Arguments: map[string]any{"prompt": "review", "cwd": t.TempDir()},
 	})
 	if err != nil || res.IsError {
 		t.Fatalf("agy_run: err=%v res=%+v", err, res)
@@ -207,7 +207,7 @@ func TestAgyRunAndStatusOverMCP(t *testing.T) {
 
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "agy_run",
-		Arguments: map[string]any{"prompt": "review"},
+		Arguments: map[string]any{"prompt": "review", "cwd": t.TempDir()},
 	})
 	if err != nil || res.IsError {
 		t.Fatalf("agy_run: err=%v res=%+v", err, res)

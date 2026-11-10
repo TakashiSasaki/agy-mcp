@@ -49,7 +49,7 @@ func TestRunDiscoveryContract(t *testing.T) {
 			}
 			for field, prop := range schema.Properties {
 				for _, example := range prop.Examples {
-					args := map[string]any{"prompt": "task", "project": "example-project"}
+					args := map[string]any{"prompt": "task", "project": "example-project", "cwd": "/work"}
 					args[field] = example
 					if err := resolved.Validate(args); err != nil {
 						t.Errorf("%s example violates advertised schema: %v", field, err)
