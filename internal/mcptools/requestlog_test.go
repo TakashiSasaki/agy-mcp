@@ -388,3 +388,141 @@ func assertRequestLoggingCompletions(t *testing.T, buf *bytes.Buffer, toolCount 
 		t.Fatalf("request log leaked private payload: %s", buf)
 	}
 }
+
+func TestRequestLoggingArgKeys(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	wrapped := requestLoggingMiddleware(log.New(&buf, "", 0))(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+		return &mcp.CallToolResult{}, nil
+	})
+	args := json.RawMessage(`{"prompt":"secret-val","cwd":"/path","project":"proj"}`)
+	_, err := wrapped(t.Context(), "tools/call", &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: toolAgyRun, Arguments: args}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := readRequestLogs(t, &buf)
+	if len(entries) != 2 {
+		t.Fatalf("got %d records, want 2", len(entries))
+	}
+	wantKeys := []string{"cwd", "project", "prompt"}
+	for _, e := range entries {
+		if !slices.Equal(e.ArgKeys, wantKeys) {
+			t.Fatalf("arg_keys = %v, want %v", e.ArgKeys, wantKeys)
+		}
+	}
+	if strings.Contains(buf.String(), "secret-val") {
+		t.Fatalf("argument values leaked into log: %s", &buf)
+	}
+}
+
+func TestRequestLoggingErrorCategory(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		errMsg       string
+		wantCategory string
+	}{
+		{"stat /data/nonexistent: no such file or directory", "not_found"},
+		{"directory not found on server", "not_found"},
+		{"invalid argument: root must be absolute", "invalid_argument"},
+		{"missing required project identifier", "invalid_argument"},
+		{"permission denied opening lock", "permission_denied"},
+		{"project registration already exists", "already_exists"},
+		{"timeout waiting for daemon response", "timeout"},
+		{"daemon is busy processing another request", "busy"},
+		{"remote service unavailable", "service_unavailable"},
+		{"internal unexpected failure", "unknown"},
+	} {
+		var buf bytes.Buffer
+		wrapped := requestLoggingMiddleware(log.New(&buf, "", 0))(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+			return &mcp.CallToolResult{
+				IsError: true,
+				Content: []mcp.Content{&mcp.TextContent{Text: tc.errMsg}},
+			}, nil
+		})
+		_, err := wrapped(t.Context(), "tools/call", &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: toolAgyCreateProject}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := readRequestLogs(t, &buf)
+		if len(entries) != 2 {
+			t.Fatalf("got %d records, want 2", len(entries))
+		}
+		done := entries[1]
+		if done.Outcome != "tool_error" || done.ErrorCategory != tc.wantCategory {
+			t.Fatalf("for %q, got error_category = %q (outcome %q), want %q", tc.errMsg, done.ErrorCategory, done.Outcome, tc.wantCategory)
+		}
+	}
+}
+
+func TestRequestLoggingStartErrorDiagnostics(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	wrapped := requestLoggingMiddleware(log.New(&buf, "", 0))(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+		payload, _ := json.Marshal(startErrorOutput{
+			StartErrorCode: "cloud_sync_unavailable",
+			NextAction:     "check_configuration",
+			QuotaGroup:     "gemini-flash",
+			JobID:          requestLogTestJobID,
+			JobStarted:     new(false),
+		})
+		return &mcp.CallToolResult{
+			IsError:           true,
+			StructuredContent: json.RawMessage(payload),
+		}, nil
+	})
+	_, err := wrapped(t.Context(), "tools/call", &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: toolAgyRun}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := readRequestLogs(t, &buf)
+	if len(entries) != 2 {
+		t.Fatalf("got %d records, want 2", len(entries))
+	}
+	done := entries[1]
+	if done.StartErrorCode != "cloud_sync_unavailable" || done.NextAction != "check_configuration" || done.QuotaGroup != "gemini-flash" {
+		t.Fatalf("unexpected start error diagnostics: %+v", done)
+	}
+}
+
+func TestRequestLoggingQuietMode(t *testing.T) {
+	t.Setenv("MCP_LOG_QUIET", "1")
+	var buf bytes.Buffer
+	middleware := requestLoggingMiddleware(log.New(&buf, "", 0))
+
+	// Routine initialize (ok) should be suppressed
+	wrappedInit := middleware(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+		return &mcp.InitializeResult{}, nil
+	})
+	_, _ = wrappedInit(t.Context(), "initialize", &mcp.InitializeRequest{})
+	if buf.Len() != 0 {
+		t.Fatalf("expected routine initialize to be suppressed, got: %s", &buf)
+	}
+
+	// Routine tools/list (ok) should be suppressed
+	wrappedList := middleware(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+		return &mcp.ListToolsResult{}, nil
+	})
+	_, _ = wrappedList(t.Context(), "tools/list", &mcp.ListToolsRequest{})
+	if buf.Len() != 0 {
+		t.Fatalf("expected routine tools/list to be suppressed, got: %s", &buf)
+	}
+
+	// tools/call should NOT be suppressed
+	wrappedCall := middleware(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+		return &mcp.CallToolResult{}, nil
+	})
+	_, _ = wrappedCall(t.Context(), "tools/call", &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: toolAgyStatus}})
+	if buf.Len() == 0 {
+		t.Fatal("expected tools/call to be logged even in quiet mode")
+	}
+
+	// Error outcomes on initialize should NOT be suppressed
+	buf.Reset()
+	wrappedFail := middleware(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+		return nil, errors.New("init-failed")
+	})
+	_, _ = wrappedFail(t.Context(), "initialize", &mcp.InitializeRequest{})
+	if buf.Len() == 0 {
+		t.Fatal("expected failed initialize to be logged even in quiet mode")
+	}
+}
