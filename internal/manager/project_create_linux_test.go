@@ -13,35 +13,36 @@ func TestCreateProjectReusesNativeRegistration(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("AGY project creation requires an unprivileged service")
 	}
-	for _, tc := range []struct {
-		name, exit string
-	}{
-		{name: "created", exit: "0"},
-		{name: "interrupted after writing", exit: "1"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m, _ := testCloudWorker(t)
-			root, err := filepath.EvalSymlinks(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			fixtures := t.TempDir()
-			const projectID = "new-native-project"
-			writeProjectResources(t, fixtures, "fixture.json", projectID, filepath.Base(root), projectFileURI(root, ""))
-			calls := filepath.Join(fixtures, "calls")
-			t.Setenv("AGY_CREATE_TEST_ROOT", root)
-			t.Setenv("AGY_CREATE_TEST_FIXTURE", filepath.Join(fixtures, "fixture.json"))
-			t.Setenv("AGY_CREATE_TEST_REGISTRATION", filepath.Join(m.projectsDir, projectID+".json"))
-			t.Setenv("AGY_CREATE_TEST_CALLS", calls)
-			t.Setenv("AGY_CREATE_TEST_EXIT", tc.exit)
-			t.Setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "false")
-			binDir := t.TempDir()
-			m.cfg.AgyPath = filepath.Join(binDir, "agy")
-			const script = `#!/bin/sh
+	for _, ver := range []string{"1.5.4", "1.5.5"} {
+		for _, tc := range []struct {
+			name, exit string
+		}{
+			{name: "created", exit: "0"},
+			{name: "interrupted after writing", exit: "1"},
+		} {
+			t.Run(ver+"/"+tc.name, func(t *testing.T) {
+				m, _ := testCloudWorker(t)
+				root, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				fixtures := t.TempDir()
+				const projectID = "new-native-project"
+				writeProjectResources(t, fixtures, "fixture.json", projectID, filepath.Base(root), projectFileURI(root, ""))
+				calls := filepath.Join(fixtures, "calls")
+				t.Setenv("AGY_CREATE_TEST_ROOT", root)
+				t.Setenv("AGY_CREATE_TEST_FIXTURE", filepath.Join(fixtures, "fixture.json"))
+				t.Setenv("AGY_CREATE_TEST_REGISTRATION", filepath.Join(m.projectsDir, projectID+".json"))
+				t.Setenv("AGY_CREATE_TEST_CALLS", calls)
+				t.Setenv("AGY_CREATE_TEST_EXIT", tc.exit)
+				t.Setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "false")
+				binDir := t.TempDir()
+				m.cfg.AgyPath = filepath.Join(binDir, "agy")
+				script := `#!/bin/sh
 set -eu
 [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ]
 if [ "$1" = "--version" ]; then
-  printf '%s\n' 1.5.4
+  printf '%s\n' ` + ver + `
   exit 0
 fi
 [ "$#" = 3 ]
@@ -93,6 +94,7 @@ exit "$AGY_CREATE_TEST_EXIT"
 			}
 		})
 	}
+}
 }
 
 // Without the path check, a literal '#' would be stored as a fragment. Without

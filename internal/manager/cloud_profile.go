@@ -19,7 +19,7 @@ import (
 
 const (
 	cloudLinux           = "linux"
-	cloudAGYVersion      = "1.5.4" // Single qualified release. See docs/self-hosting.md.
+	cloudAGYVersion      = "1.5.4 or 1.5.5" // Qualified releases. See docs/self-hosting.md.
 	cloudProfileDir      = ".agy-mcp-sync"
 	cloudWorkerFile      = "worker.json"
 	cloudStoreFile       = "store.json"
@@ -29,18 +29,30 @@ const (
 	remoteControlService = "antigravity-cli-daemon.service"
 )
 
+var qualifiedCloudAGYVersions = []string{"1.5.4", "1.5.5"}
+
+func isQualifiedCloudAGYVersion(v string) bool {
+	for _, q := range qualifiedCloudAGYVersions {
+		if v == q {
+			return true
+		}
+	}
+	return false
+}
+
 // ErrCloudAGYVersion indicates that the worker found an unqualified CLI
 // version. Retrying startup cannot help until the installation changes.
 var ErrCloudAGYVersion = errors.New("unsupported AGY version for cloud job sync")
 
 type cloudWorkerIdentity struct {
-	PID      int       `json:"pid"`
-	BootID   string    `json:"boot_id"`
-	Ticks    uint64    `json:"start_ticks"`
-	Store    string    `json:"store"`
-	AGYPath  string    `json:"agy_path"`
-	AGYSize  int64     `json:"agy_size"`
-	AGYMTime time.Time `json:"agy_mtime"`
+	PID        int       `json:"pid"`
+	BootID     string    `json:"boot_id"`
+	Ticks      uint64    `json:"start_ticks"`
+	Store      string    `json:"store"`
+	AGYPath    string    `json:"agy_path"`
+	AGYSize    int64     `json:"agy_size"`
+	AGYMTime   time.Time `json:"agy_mtime"`
+	AGYVersion string    `json:"agy_version,omitempty"`
 }
 
 type cloudMaintenance struct {
@@ -177,7 +189,8 @@ func (m *Manager) identifyCloudWorker(ctx context.Context) (cloudWorkerIdentity,
 	if err != nil {
 		return identity, err
 	}
-	if err := m.checkCloudAGYVersion(ctx, agy); err != nil {
+	version, err := m.checkCloudAGYVersion(ctx, agy)
+	if err != nil {
 		return identity, err
 	}
 	pid := os.Getpid()
@@ -186,22 +199,23 @@ func (m *Manager) identifyCloudWorker(ctx context.Context) (cloudWorkerIdentity,
 		return identity, fmt.Errorf("cannot verify sync worker process identity")
 	}
 	return cloudWorkerIdentity{PID: pid, BootID: readBootID(), Ticks: ticks, Store: store,
-		AGYPath: agy, AGYSize: info.Size(), AGYMTime: info.ModTime()}, nil
+		AGYPath: agy, AGYSize: info.Size(), AGYMTime: info.ModTime(), AGYVersion: version}, nil
 }
 
-func (m *Manager) checkCloudAGYVersion(ctx context.Context, agy string) error {
+func (m *Manager) checkCloudAGYVersion(ctx context.Context, agy string) (string, error) {
 	raw, err := m.readAgyVersion(ctx, agy)
 	if err != nil {
-		return err
+		return "", err
 	}
 	version, err := agyver.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("cannot verify AGY version for cloud job sync (requires %s): %w", cloudAGYVersion, err)
+		return "", fmt.Errorf("cannot verify AGY version for cloud job sync (requires %s): %w", cloudAGYVersion, err)
 	}
-	if version.String() != cloudAGYVersion {
-		return fmt.Errorf("%w: found %s, requires qualified AGY %s", ErrCloudAGYVersion, version, cloudAGYVersion)
+	vStr := version.String()
+	if !isQualifiedCloudAGYVersion(vStr) {
+		return "", fmt.Errorf("%w: found %s, requires qualified AGY %s", ErrCloudAGYVersion, version, cloudAGYVersion)
 	}
-	return nil
+	return vStr, nil
 }
 
 // StartCloudJob is the MCP job admission path. StartJob also serves internal

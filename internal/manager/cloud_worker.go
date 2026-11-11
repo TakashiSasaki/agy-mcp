@@ -60,7 +60,11 @@ func (m *Manager) RunCloudSyncWorker(ctx context.Context) error {
 		return err
 	}
 	defer func() { _ = os.Remove(filepath.Join(m.cloudDir(), cloudWorkerFile)) }()
-	log.Printf("cloud sync worker ready for %s on AGY %s", identity.Store, cloudAGYVersion)
+	agyVersion := identity.AGYVersion
+	if agyVersion == "" {
+		agyVersion = cloudAGYVersion
+	}
+	log.Printf("cloud sync worker ready for %s on AGY %s", identity.Store, agyVersion)
 
 	ticker := time.NewTicker(cloudPollInterval)
 	defer ticker.Stop()

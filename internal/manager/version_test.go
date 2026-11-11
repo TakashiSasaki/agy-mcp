@@ -327,3 +327,62 @@ func TestVersionOutputForMessageCutsAgyErrorNotAtLineStart(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckCloudAGYVersion(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		raw       string
+		wantVer   string
+		wantErr   string
+		isVersion bool
+	}{
+		{
+			name:    "qualified 1.5.4",
+			raw:     "1.5.4\n",
+			wantVer: "1.5.4",
+		},
+		{
+			name:    "qualified 1.5.5",
+			raw:     "1.5.5\n",
+			wantVer: "1.5.5",
+		},
+		{
+			name:      "older 1.5.3",
+			raw:       "1.5.3\n",
+			wantErr:   "found 1.5.3, requires qualified AGY 1.5.4 or 1.5.5",
+			isVersion: true,
+		},
+		{
+			name:      "newer 1.5.6",
+			raw:       "1.5.6\n",
+			wantErr:   "found 1.5.6, requires qualified AGY 1.5.4 or 1.5.5",
+			isVersion: true,
+		},
+		{
+			name:    "invalid output",
+			raw:     "unrecognized banner\n",
+			wantErr: "cannot verify AGY version for cloud job sync (requires 1.5.4 or 1.5.5)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _ := versionManager(t, tc.raw, nil)
+			got, err := m.checkCloudAGYVersion(t.Context(), "/usr/bin/agy")
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("checkCloudAGYVersion() error = %v, want substring %q", err, tc.wantErr)
+				}
+				if tc.isVersion && !errors.Is(err, ErrCloudAGYVersion) {
+					t.Fatalf("checkCloudAGYVersion() error %v does not wrap ErrCloudAGYVersion", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("checkCloudAGYVersion() unexpected error: %v", err)
+			}
+			if got != tc.wantVer {
+				t.Fatalf("checkCloudAGYVersion() = %q, want %q", got, tc.wantVer)
+			}
+		})
+	}
+}
