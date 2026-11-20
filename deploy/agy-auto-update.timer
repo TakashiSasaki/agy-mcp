@@ -2,8 +2,7 @@
 Description=Check for AGY CLI updates
 
 [Timer]
-OnBootSec=2min
-OnUnitInactiveSec=15min
+OnCalendar=*:0/15
 AccuracySec=30s
 Persistent=true
 
