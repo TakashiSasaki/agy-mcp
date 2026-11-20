@@ -14,7 +14,7 @@ import (
 )
 
 // Without the ErrCloudAGYVersion branch in main, systemd would retry the
-// unqualified binary just as it would retry a failed probe.
+// too-old binary just as it would retry a failed probe.
 func TestSyncWorkerVersionExitStatus(t *testing.T) {
 	t.Parallel()
 	bin, err := buildBinary()
@@ -25,10 +25,10 @@ func TestSyncWorkerVersionExitStatus(t *testing.T) {
 		name, version, diagnostic string
 		exit                      int
 	}{
-		{"qualified 1.5.4", "1.5.4", "cloud sync requires the loaded antigravity-cli-daemon.service user unit", 1},
-		{"qualified 1.5.5", "1.5.5", "cloud sync requires the loaded antigravity-cli-daemon.service user unit", 1},
-		{"older", "1.5.3", "found 1.5.3, requires qualified AGY 1.5.4 or 1.5.5", 78},
-		{"newer", "1.5.6", "found 1.5.6, requires qualified AGY 1.5.4 or 1.5.5", 78},
+		{"minimum 1.5.4", "1.5.4", "cloud sync requires the loaded antigravity-cli-daemon.service user unit", 1},
+		{"newer 1.5.5", "1.5.5", "cloud sync requires the loaded antigravity-cli-daemon.service user unit", 1},
+		{"older", "1.5.3", "found 1.5.3, requires AGY 1.5.4 or newer", 78},
+		{"newer", "1.5.13", "cloud sync requires the loaded antigravity-cli-daemon.service user unit", 1},
 		{"unreadable", "private-probe-banner", "cannot verify AGY version", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

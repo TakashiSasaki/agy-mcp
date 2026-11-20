@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -209,6 +210,11 @@ func (m *Manager) agyBinaryChecked(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// A managed current symlink may be atomically advanced without restarting
+	// MCP clients. Cache against its resolved target, not the stable link.
+	if resolved, resolveErr := filepath.EvalSymlinks(agy); resolveErr == nil {
+		agy = resolved
+	}
 	m.verifyMu.Lock()
 	defer m.verifyMu.Unlock()
 	if m.verifiedAgy == agy {
@@ -239,6 +245,9 @@ func (m *Manager) agyBinaryChecked(ctx context.Context) (string, error) {
 // Priming a path that a later AgyBinary resolves differently is harmless:
 // agyBinaryChecked re-probes on a cache miss.
 func (m *Manager) markAgyVerified(agy string) {
+	if resolved, err := filepath.EvalSymlinks(agy); err == nil {
+		agy = resolved
+	}
 	m.verifyMu.Lock()
 	defer m.verifyMu.Unlock()
 	m.verifiedAgy = agy

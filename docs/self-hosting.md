@@ -11,19 +11,25 @@ In either deployment, a separate supervisor runs Antigravity CLI (`agy`) for eac
 
 ## Required cloud job sync
 
-Both run tools require a registered cloud project and a live sync worker. The supported configuration uses AGY 1.5.4 or 1.5.5, Linux and the existing `antigravity-cli-daemon.service` systemd user unit. Set up and sign in to AGY, register the cloud project and start Remote Control before enabling new job admission. Tool discovery and existing job reads remain available while the worker is offline.
+Both run tools require a registered cloud project and a live sync worker. The configuration requires AGY 1.5.4 or newer, Linux and the existing `antigravity-cli-daemon.service` systemd user unit. Set up and sign in to AGY, register the cloud project and start Remote Control before enabling new job admission. Tool discovery and existing job reads remain available while the worker is offline.
 
-Cloud job sync and project creation support qualified AGY CLI releases (1.5.4 and 1.5.5). Pin a release that passes project registration, job execution and cloud sync checks. Change the qualified versions and the service pin together when advancing to verified releases.
+The version floor is not a guarantee that future AGY releases remain compatible. Check job execution, project registration and cloud sync after changing versions. The managed updater below advances to the latest release without a fixed allowlist.
 
 Use one canonical local `AGY_MCP_STATE_DIR` per AGY profile. Set the same directory in the worker, the HTTP server and the tunnel child. The worker records this association in the profile's private `.agy-mcp-sync` directory. A separate job store needs a separate AGY profile. Keep the same installed executable for the worker and both transports.
 
-Keep a verified AGY 1.5.4 or 1.5.5 executable at a versioned path. Use the same executable in `AGY_MCP_AGY_PATH` for the worker and both MCP transports, and in `ExecStart` for `antigravity-cli-daemon.service`. Set `AGY_CLI_DISABLE_AUTO_UPDATE=true` in each service's environment. The CLI can replace its own executable even at a versioned path, so keep the pin and its directory unwritable to the service account. Check the pinned executable with `--version` before starting the services. [AGY updater settings](https://antigravity.google/docs/cli/troubleshooting/#resolve-self-updater-locks-and-failures)
+Use the same managed AGY executable in `AGY_MCP_AGY_PATH` for the worker and both MCP transports, and in `ExecStart` for `antigravity-cli-daemon.service`. The managed updater keeps the ordinary `agy` command updated and switches a write-protected snapshot at `~/.local/opt/agy/managed/current/agy` when the shared profile is idle. Keep `AGY_CLI_DISABLE_AUTO_UPDATE=true` in service environments: this avoids uncoordinated self-replacement, while the updater runs the explicit `agy update` command. Check the managed executable with `--version` before starting the services. [AGY updater settings](https://antigravity.google/docs/cli/troubleshooting/#resolve-self-updater-locks-and-failures)
 
 Copy [the sync worker unit](../deploy/agy-mcp-sync.service) to the systemd user unit directory and adapt its AGY path, agy-mcp path and job store to the installation. On hosts with a Remote Control watchdog, wrap its existing command with `agy-mcp sync-watchdog -- <command>`, using the same job store. The [watchdog drop-in](../deploy/agy-sync-watchdog.conf) shows this host's configuration. Run `systemctl --user daemon-reload` and `systemctl --user enable --now agy-mcp-sync.service`. Bring up the MCP transports using the same binary. From MCP, list cloud projects, submit a disposable job with one of those IDs and wait on the returned `job_id` until its sync settles.
 
 The worker keeps working after an MCP client disconnects. During a drain or restart, new submissions may return `cloud_sync_busy` and `job_started: false`. Retry the same request and key after maintenance. Keep normal conversation writes on the MCP path. To run turns directly from the browser or CLI, stop the sync worker first and start it after those turns finish.
 
-If the configured AGY executable is replaced with an unqualified release, the worker refuses to start. The journal reports the detected and required versions, and the supplied systemd unit stops retrying on exit status 78 (`CONFIG`). Restore the qualified path across the services, reload any changed units and start the worker. Check a previously submitted job by its original ID; retry a refused submission with the same request and key.
+If the configured AGY executable is older than the minimum, the worker refuses to start. The journal reports the detected and required versions, and the supplied systemd unit stops retrying on exit status 78 (`CONFIG`). Restore a supported executable across the services, reload any changed units and start the worker. Check a previously submitted job by its original ID; retry a refused submission with the same request and key.
+
+### Automatic AGY updates on this host
+
+Install `deploy/agy-auto-update.py` as `~/.local/libexec/agy-mcp-auto-update`, and install and enable `deploy/agy-auto-update.service` and `deploy/agy-auto-update.timer` as systemd user units. For an existing deployment, initialize `managed/current` as a symlink to the directory of the running write-protected AGY binary before changing the service paths; then coordinate the first rollout with the admission lock. For a fresh installation, create the first write-protected snapshot and `current` symlink before starting the sync worker. Configure the Remote Control daemon, worker, HTTP and tunnel services, and any local stdio client to use `managed/current/agy`.
+
+The timer runs `agy update` at boot and every 15 minutes after the previous check. It stages a content-addressed, write-protected copy, then uses `sync-watchdog` to hold the admission lock and defer cutover while jobs or conversations are active. The Remote Control daemon and sync worker restart against the same new snapshot; the previous snapshot is retained for recovery. A failed check leaves the current service in place; inspect `journalctl --user -u agy-auto-update.service` and the timer. A release can remain pending while the profile is busy or the update source is unavailable. Previously launched stdio servers using another agy-mcp executable or stale configuration must reconnect after an agy-mcp server upgrade.
 
 For an upgrade or rollback, stop intake and drain existing execution. Let pending sync settle before stopping the worker when possible. Keep the job store, sync receipts and profile maintenance record. Restore the previous binary and the matching service configuration together, including the watchdog command. When restoring a cloud-capable build, start the worker before admitting jobs and verify any pending job by its original ID. If the worker stopped during maintenance, let it restore Remote Control from its journal before rolling back.
 
@@ -44,7 +50,7 @@ git clone --branch codex/local-enhancements https://github.com/TakashiSasaki/agy
 cd agy-mcp
 git rev-parse HEAD
 
-agy_bin="$HOME/.local/opt/agy/1.5.4/agy"  # Or 1.5.5: Verified CLI installed at the pinned path above.
+agy_bin="$HOME/.local/opt/agy/managed/current/agy"  # Managed snapshot of the current CLI.
 agy_mcp_bin="$HOME/.local/bin/agy-mcp"
 agy_state_dir="$HOME/.local/state/agy-mcp"
 install -d -m 700 "$agy_state_dir"

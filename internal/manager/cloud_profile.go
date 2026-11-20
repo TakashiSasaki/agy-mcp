@@ -19,7 +19,7 @@ import (
 
 const (
 	cloudLinux           = "linux"
-	cloudAGYVersion      = "1.5.4 or 1.5.5" // Qualified releases. See docs/self-hosting.md.
+	cloudAGYVersion      = "1.5.4 or newer"
 	cloudProfileDir      = ".agy-mcp-sync"
 	cloudWorkerFile      = "worker.json"
 	cloudStoreFile       = "store.json"
@@ -29,18 +29,9 @@ const (
 	remoteControlService = "antigravity-cli-daemon.service"
 )
 
-var qualifiedCloudAGYVersions = []string{"1.5.4", "1.5.5"}
+var cloudAGYMinimum = agyver.Version{Major: 1, Minor: 5, Patch: 4}
 
-func isQualifiedCloudAGYVersion(v string) bool {
-	for _, q := range qualifiedCloudAGYVersions {
-		if v == q {
-			return true
-		}
-	}
-	return false
-}
-
-// ErrCloudAGYVersion indicates that the worker found an unqualified CLI
+// ErrCloudAGYVersion indicates that the worker found an older CLI
 // version. Retrying startup cannot help until the installation changes.
 var ErrCloudAGYVersion = errors.New("unsupported AGY version for cloud job sync")
 
@@ -212,8 +203,8 @@ func (m *Manager) checkCloudAGYVersion(ctx context.Context, agy string) (string,
 		return "", fmt.Errorf("cannot verify AGY version for cloud job sync (requires %s): %w", cloudAGYVersion, err)
 	}
 	vStr := version.String()
-	if !isQualifiedCloudAGYVersion(vStr) {
-		return "", fmt.Errorf("%w: found %s, requires qualified AGY %s", ErrCloudAGYVersion, version, cloudAGYVersion)
+	if !version.AtLeast(cloudAGYMinimum) {
+		return "", fmt.Errorf("%w: found %s, requires AGY %s", ErrCloudAGYVersion, version, cloudAGYVersion)
 	}
 	return vStr, nil
 }
@@ -254,7 +245,7 @@ func startedJob(id, conversationID string, cloud *jobstore.CloudIntent) Job {
 func (m *Manager) cloudAdmission(req StartRequest, agy string) (gate *os.File, intent *jobstore.CloudIntent, err error) {
 	if runtime.GOOS != cloudLinux {
 		return nil, nil, refusedStart("cloud_sync_unsupported", "change_environment", false,
-			fmt.Errorf("cloud job sync requires a qualified Linux systemd deployment"))
+			fmt.Errorf("cloud job sync requires a Linux systemd deployment"))
 	}
 	if len(req.Title) > 4096 {
 		return nil, nil, refusedStart("invalid_argument", "change_request", false, fmt.Errorf("title exceeds 4096 bytes"))

@@ -24,7 +24,7 @@ type ProjectCreation struct {
 // for the exact folder makes a repeat call safe after a lost response.
 func (m *Manager) CreateProject(ctx context.Context, root string) (ProjectCreation, error) {
 	if runtime.GOOS != cloudLinux {
-		return ProjectCreation{}, fmt.Errorf("project creation requires the qualified Linux AGY deployment")
+		return ProjectCreation{}, fmt.Errorf("project creation requires the Linux AGY deployment")
 	}
 	if !filepath.IsAbs(root) {
 		return ProjectCreation{}, fmt.Errorf("project root must be an absolute server-side directory")

@@ -338,31 +338,30 @@ func TestCheckCloudAGYVersion(t *testing.T) {
 		isVersion bool
 	}{
 		{
-			name:    "qualified 1.5.4",
+			name:    "minimum 1.5.4",
 			raw:     "1.5.4\n",
 			wantVer: "1.5.4",
 		},
 		{
-			name:    "qualified 1.5.5",
+			name:    "newer 1.5.5",
 			raw:     "1.5.5\n",
 			wantVer: "1.5.5",
 		},
 		{
 			name:      "older 1.5.3",
 			raw:       "1.5.3\n",
-			wantErr:   "found 1.5.3, requires qualified AGY 1.5.4 or 1.5.5",
+			wantErr:   "found 1.5.3, requires AGY 1.5.4 or newer",
 			isVersion: true,
 		},
 		{
-			name:      "newer 1.5.6",
-			raw:       "1.5.6\n",
-			wantErr:   "found 1.5.6, requires qualified AGY 1.5.4 or 1.5.5",
-			isVersion: true,
+			name:    "future release",
+			raw:     "2.0.0\n",
+			wantVer: "2.0.0",
 		},
 		{
 			name:    "invalid output",
 			raw:     "unrecognized banner\n",
-			wantErr: "cannot verify AGY version for cloud job sync (requires 1.5.4 or 1.5.5)",
+			wantErr: "cannot verify AGY version for cloud job sync (requires 1.5.4 or newer)",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
