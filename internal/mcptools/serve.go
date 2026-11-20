@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -38,7 +39,14 @@ func HTTPHandler(mgr *manager.Manager, token string) http.Handler {
 	streamable := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return NewServer(mgr)
 	}, nil)
-	return withBearerAuth(token, http.NewCrossOriginProtection().Handler(streamable))
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = fmt.Fprintf(w, "{\"status\":\"ok\",\"version\":%q}\n", serverVersion())
+	})
+	mux.Handle("/", withBearerAuth(token, http.NewCrossOriginProtection().Handler(streamable)))
+	return mux
 }
 
 // withBearerAuth wraps h to require Authorization: Bearer <token>. An empty token
