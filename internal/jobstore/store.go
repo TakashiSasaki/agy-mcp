@@ -125,6 +125,7 @@ type Progress struct {
 	StepIndex int       `json:"step_index"`
 	StepType  string    `json:"step_type,omitempty"`
 	StepState string    `json:"step_state,omitempty"`
+	ToolName  string    `json:"tool_name,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 

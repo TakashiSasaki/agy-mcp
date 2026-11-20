@@ -327,6 +327,7 @@ type statusOutput struct {
 	// notification because Claude Code never surfaces notifications to the model.
 	Quota    *quotaSummaryOutput `json:"quota,omitempty" jsonschema:"agy quota per group as the server last read it (see agy_usage). Absent when the server has no recent reading; it never waits on agy to produce one"`
 	StepType string              `json:"step_type,omitempty" jsonschema:"what agy is doing right now (for example agent_response or a tool call); a hint that lags by up to one poll. A terminal job keeps the last step it recorded rather than clearing it, so read it as live progress only while state is running"`
+	ToolName string              `json:"tool_name,omitempty" jsonschema:"the last observed tool name executed by agy, when available"`
 }
 
 // usageOutput mirrors agy's usage object on the wire. It is declared here rather
@@ -391,6 +392,7 @@ func toStatusOutput(st manager.Status) statusOutput {
 		Partial:              st.Partial,
 		NumTurns:             st.NumTurns,
 		StepType:             st.StepType,
+		ToolName:             st.ToolName,
 		ExecutionCwd:         st.ExecutionCwd,
 		GitBranch:            st.GitBranch,
 		GitHead:              st.GitHead,

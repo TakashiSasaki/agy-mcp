@@ -63,6 +63,12 @@ func TestEvidenceToolsSeparateJobAndVerification(t *testing.T) {
 	if events["state"] != "done" || events["agent_outcome"] != "success" || events["verification_outcome"] != "not_checked" || events["process"].(map[string]any)["exit_code"] != float64(0) {
 		t.Fatalf("job/agent/process outcomes: %+v", events)
 	}
+
+	// Test tail and kind_filter
+	tailEvents := call(toolAgyEvents, map[string]any{"job_id": id, "tail": true, "kind_filter": "tool"})
+	if len(tailEvents["events"].([]any)) != 1 {
+		t.Fatalf("tail + tool filter: want 1 event, got %+v", tailEvents["events"])
+	}
 	requireEvidenceIdentifier(t, cs, wirePath, id)
 	verification := call(toolAgyVerification, map[string]any{"job_id": id, "path": "junit.xml"})
 	if verification["job_state"] != "done" || verification["verification_outcome"] != "failed" || verification["errors"] != float64(1) || verification["complete"] != true {

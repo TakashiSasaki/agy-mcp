@@ -92,6 +92,9 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 				prog.StepIndex = su.StepIndex
 				prog.StepType = su.StepType
 				prog.StepState = su.State
+				if su.ToolName != "" {
+					prog.ToolName = su.ToolName
+				}
 				changed = true
 				// Append every delta rather than tracking which steps have already
 				// contributed. agy streams one agent_response step as many text_delta

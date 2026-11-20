@@ -71,6 +71,14 @@ func TestSelectProjectOverMCP(t *testing.T) {
 			if test.status == "selection_required" {
 				assertChatProjectChoices(t, out["candidates"])
 			}
+			if test.status == "cancelled" {
+				if candidates, ok := out["candidates"].([]any); !ok || len(candidates) == 0 {
+					t.Fatalf("cancelled status must include candidate choices: %+v", out)
+				}
+				if guidance, ok := out["guidance"].(string); !ok || guidance == "" {
+					t.Fatalf("cancelled status must include guidance: %+v", out)
+				}
+			}
 			assertSelectedProjectRoots(t, test.status, out["roots"])
 		})
 	}

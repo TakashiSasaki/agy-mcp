@@ -28,7 +28,8 @@ type selectProjectOutput struct {
 	Status     string          `json:"status" jsonschema:"selected when the user chose a project, selection_required when the user must choose in chat, no_matches when no cloud project matches, or declined or cancelled when the user did not choose"`
 	ProjectID  string          `json:"project_id,omitempty" jsonschema:"chosen project ID to pass as project to a run tool; present only when selected"`
 	Roots      []string        `json:"roots,omitempty" jsonschema:"registered root directories of the chosen project; use agy_resolve_workspace if the execution directory is unclear"`
-	Candidates []projectChoice `json:"candidates,omitempty" jsonschema:"choices to show the user when selection is required in chat; wait for an answer before running"`
+	Candidates []projectChoice `json:"candidates,omitempty" jsonschema:"choices to show the user when selection is required in chat or client cancelled/declined; wait for an answer before running"`
+	Guidance   string          `json:"guidance,omitempty" jsonschema:"guidance on next action or alternative discovery when elicitation is declined, cancelled, or form is unsupported"`
 }
 
 func selectCloudProject(mgr *manager.Manager, req *mcp.CallToolRequest, in selectProjectInput) (*mcp.CallToolResult, selectProjectOutput, error) {
@@ -40,9 +41,18 @@ func selectCloudProject(mgr *manager.Manager, req *mcp.CallToolRequest, in selec
 		}
 		switch answer.Action {
 		case "decline":
-			return nil, selectProjectOutput{Status: "declined"}, nil
+			return nil, selectProjectOutput{
+				Status:   "declined",
+				Guidance: "User declined form elicitation. You can use agy_list_projects(compact=true) to browse projects and pass project directly to agy_run.",
+			}, nil
 		case "cancel":
-			return nil, selectProjectOutput{Status: "cancelled"}, nil
+			projects, _ := mgr.ListProjects("", "cloud_only")
+			choices := cloudProjectChoices(projects, strings.TrimSpace(in.Query))
+			return nil, selectProjectOutput{
+				Status:     "cancelled",
+				Candidates: choices,
+				Guidance:   "Form selection was cancelled or client does not support interactive form elicitation. Use candidates or call agy_list_projects(compact=true) to inspect project IDs and pass project to agy_run.",
+			}, nil
 		case "accept":
 			selectedID, _ = answer.Content[projectSelectionField].(string)
 			if selectedID == "" {
@@ -76,7 +86,11 @@ func selectCloudProject(mgr *manager.Manager, req *mcp.CallToolRequest, in selec
 			return projectChoiceForm(choices), selectProjectOutput{}, nil
 		}
 	}
-	return nil, selectProjectOutput{Status: "selection_required", Candidates: choices}, nil
+	return nil, selectProjectOutput{
+		Status:     "selection_required",
+		Candidates: choices,
+		Guidance:   "Client does not support form elicitation. Display candidate choices to user or choose one and pass project to agy_run.",
+	}, nil
 }
 
 func cloudProjectChoices(projects []manager.ProjectInfo, query string) []projectChoice {

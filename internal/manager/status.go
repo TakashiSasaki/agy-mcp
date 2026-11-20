@@ -220,6 +220,8 @@ type Status struct {
 	// so a terminal job keeps the last step it recorded rather than clearing it;
 	// only a running job's is current.
 	StepType string
+	// ToolName is the last observed tool name executed by agy, when available.
+	ToolName string
 }
 
 // Status derives a job's status from the on-disk store.
@@ -278,6 +280,7 @@ func (m *Manager) Status(id string) (Status, error) {
 			st.SelectedModelSource = ModelSourceCLIInit
 		}
 		st.StepType = prog.StepType
+		st.ToolName = prog.ToolName
 		st.ProgressUpdatedAt = prog.UpdatedAt
 		st.StepIndex = prog.StepIndex
 	}

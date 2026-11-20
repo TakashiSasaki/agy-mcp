@@ -115,9 +115,13 @@ func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manage
 		// (the tool description is far away by then). Saying the job is still running
 		// also has to be unambiguous, or a caller reads "not done" as "failed" and
 		// re-sends the same prompt, paying for the work twice.
-		out.Note = "wait cap reached; this is not a failure, the job is still running. " +
-			"Call agy_wait with this job_id to block until it finishes, or agy_status to check it now. " +
-			"Do not re-send the prompt."
+		detail := ""
+		if st.ToolName != "" {
+			detail = fmt.Sprintf(" Last tool: %s (step %d).", st.ToolName, st.StepIndex)
+		} else if st.StepType != "" {
+			detail = fmt.Sprintf(" Last activity: %s (step %d).", st.StepType, st.StepIndex)
+		}
+		out.Note = fmt.Sprintf("wait cap reached; this is not a failure, the job is still running.%s Call agy_wait with this job_id to block until it finishes, or agy_status to check it now. Do not re-send the prompt.", detail)
 	} else if !terminal {
 		out.Note = "execution finished; cloud sync is still pending. Call agy_wait again with this job_id."
 	}

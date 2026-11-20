@@ -102,6 +102,27 @@ func TestProjectsToolsOverMCP(t *testing.T) {
 	if out["resolved"] != false || out["ambiguous"] != false || out["path"] != nil || out["branch"] != nil || out["head"] != nil || out["error"] == nil {
 		t.Fatalf("missing branch gave an unsafe fallback: %+v", out)
 	}
+
+	// 3. Call agy_list_projects with compact=true and limit=1
+	resCompact, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name: toolAgyListProjects,
+		Arguments: map[string]any{
+			"compact": true,
+			"limit":   1,
+		},
+	})
+	if err != nil || resCompact.IsError {
+		t.Fatalf("call agy_list_projects compact: err=%v, res=%+v", err, resCompact)
+	}
+	scCompact := structMap(t, resCompact.StructuredContent)
+	compactProjs, ok := scCompact["compact_projects"].([]any)
+	if !ok || len(compactProjs) != 1 {
+		t.Fatalf("expected 1 compact project, got %#v", scCompact["compact_projects"])
+	}
+	cp0 := compactProjs[0].(map[string]any)
+	if cp0["id"] != "sample-app" || cp0["name"] != "Sample App" {
+		t.Errorf("unexpected compact project: %#v", cp0)
+	}
 }
 
 // Mutation guards: exact project IDs must consider all matches and the MCP

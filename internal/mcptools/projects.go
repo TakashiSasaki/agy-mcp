@@ -2,6 +2,7 @@ package mcptools
 
 import (
 	"context"
+	"slices"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tphakala/agy-mcp/v2/internal/manager"
@@ -21,10 +22,26 @@ type createProjectInput struct {
 type listProjectsInput struct {
 	Query      string `json:"query,omitempty" jsonschema:"optional query substring to filter projects by name, id, repository URL, or folder name"`
 	SyncFilter string `json:"sync_filter,omitempty" jsonschema:"optional filter by cloud sync status: 'all' (default), 'cloud_only' (synchronized with Antigravity cloud / AgiHub), or 'local_only' (local-only or unregistered repositories)"`
+	Compact    bool   `json:"compact,omitempty" jsonschema:"if true, returns compact project summaries (id, name, root, is_cloud_synced, sync_scope) omitting detailed linked worktrees"`
+	Limit      int    `json:"limit,omitempty" jsonschema:"maximum number of projects to return; default 0 returns all matching projects"`
+}
+
+type compactProjectInfo struct {
+	ID                string   `json:"id" jsonschema:"project identifier"`
+	Name              string   `json:"name" jsonschema:"human-readable project name"`
+	Root              string   `json:"root" jsonschema:"root directory of the project container or repository"`
+	Roots             []string `json:"roots,omitempty" jsonschema:"all registered roots associated with this project ID when multi-root"`
+	RepositoryURL     string   `json:"repository_url,omitempty" jsonschema:"git remote fetch URL if configured"`
+	DefaultBranch     string   `json:"default_branch,omitempty" jsonschema:"default or main branch name"`
+	IsCloudSynced     bool     `json:"is_cloud_synced" jsonschema:"true if this project is registered and synchronized with Antigravity cloud / AgiHub"`
+	SyncScope         string   `json:"sync_scope" jsonschema:"synchronization scope: 'cloud', 'local_only', 'cli_default', or 'unregistered'"`
+	ConversationCount int      `json:"conversation_count" jsonschema:"total number of conversation sessions recorded for this project"`
+	LastActiveTime    string   `json:"last_active_time,omitempty" jsonschema:"RFC3339 timestamp of the most recent conversation turn or update in this project"`
 }
 
 type listProjectsOutput struct {
-	Projects []manager.ProjectInfo `json:"projects" jsonschema:"list of discovered projects, repositories, and linked worktrees; multi-root projects have one entry per root and may repeat a project ID"`
+	Projects        []manager.ProjectInfo `json:"projects,omitempty" jsonschema:"list of discovered projects, repositories, and linked worktrees; multi-root projects have one entry per root and may repeat a project ID"`
+	CompactProjects []compactProjectInfo  `json:"compact_projects,omitempty" jsonschema:"compact project summaries deduplicated by project ID when compact is true"`
 }
 
 type resolveWorkspaceInput struct {
@@ -57,7 +74,7 @@ func registerProjects(s *toolServer, mgr *manager.Manager) {
 		Name:        toolAgyListProjects,
 		Title:       "List registered projects",
 		Annotations: annReadLocal,
-		Description: "List registered Antigravity projects and repositories under /data with their paths, git remote URLs, default branches, active linked worktrees, and cloud synchronization status (is_cloud_synced, sync_scope, conversation_count, last_active_time). Every local resource is retained; project IDs can repeat across roots, and distinct registrations sharing a root remain discoverable. Ordinary repositories and shared-bare repositories both enumerate linked worktrees. Local file URIs are decoded; remote file authorities and nonlocal URIs are omitted. Use sync_filter ('cloud_only', 'local_only') to filter by AgiHub cloud synchronization status. Use query to filter by name, ID, or repo URL. Pair with agy_resolve_workspace to resolve a project to a concrete working directory for agy_run.",
+		Description: "List registered Antigravity projects and repositories under /data with their paths, git remote URLs, default branches, active linked worktrees, and cloud synchronization status (is_cloud_synced, sync_scope, conversation_count, last_active_time). Every local resource is retained; project IDs can repeat across roots, and distinct registrations sharing a root remain discoverable. Ordinary repositories and shared-bare repositories both enumerate linked worktrees. Local file URIs are decoded; remote file authorities and nonlocal URIs are omitted. Use sync_filter ('cloud_only', 'local_only') to filter by AgiHub cloud synchronization status. Use query to filter by name, ID, or repo URL. Set compact to true for lightweight project summaries without detailed worktrees, deduplicated by ID. Set limit to bound the returned results. Pair with agy_resolve_workspace to resolve a project to a concrete working directory for agy_run.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listProjectsInput) (*mcp.CallToolResult, listProjectsOutput, error) {
 		projs, err := mgr.ListProjects(in.Query, in.SyncFilter)
 		if err != nil {
@@ -65,6 +82,38 @@ func registerProjects(s *toolServer, mgr *manager.Manager) {
 		}
 		if projs == nil {
 			projs = []manager.ProjectInfo{}
+		}
+		if in.Compact {
+			seen := make(map[string]int)
+			compact := make([]compactProjectInfo, 0, len(projs))
+			for _, p := range projs {
+				if idx, exists := seen[p.ID]; exists {
+					if !slices.Contains(compact[idx].Roots, p.Root) {
+						compact[idx].Roots = append(compact[idx].Roots, p.Root)
+					}
+					continue
+				}
+				seen[p.ID] = len(compact)
+				compact = append(compact, compactProjectInfo{
+					ID:                p.ID,
+					Name:              p.Name,
+					Root:              p.Root,
+					Roots:             []string{p.Root},
+					RepositoryURL:     p.RepositoryURL,
+					DefaultBranch:     p.DefaultBranch,
+					IsCloudSynced:     p.IsCloudSynced,
+					SyncScope:         p.SyncScope,
+					ConversationCount: p.ConversationCount,
+					LastActiveTime:    p.LastActiveTime,
+				})
+			}
+			if in.Limit > 0 && len(compact) > in.Limit {
+				compact = compact[:in.Limit]
+			}
+			return nil, listProjectsOutput{CompactProjects: compact}, nil
+		}
+		if in.Limit > 0 && len(projs) > in.Limit {
+			projs = projs[:in.Limit]
 		}
 		return nil, listProjectsOutput{Projects: projs}, nil
 	})

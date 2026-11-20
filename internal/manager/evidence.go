@@ -58,6 +58,8 @@ type LogPage struct {
 type EventsRequest struct {
 	JobID, Cursor   string
 	Limit, MaxBytes int
+	Tail            bool
+	KindFilter      string
 }
 
 type EventEntry struct {
@@ -380,7 +382,7 @@ func (m *Manager) Events(req EventsRequest) (EventsPage, error) {
 	}
 	out.Available = true
 	reader := bufio.NewReader(io.NewSectionReader(f, c.Offset, size-c.Offset))
-	if err := scanEventRecords(reader, &c, size, budget, limit, &out); err != nil {
+	if err := scanEventRecords(reader, &c, size, budget, limit, req.Tail && req.Cursor == "", req.KindFilter, &out); err != nil {
 		return out, err
 	}
 	out.HasMore = c.Offset < size && !out.PendingRecord
@@ -425,10 +427,35 @@ func readEvidenceOutcomes(dir string) (*jobstore.ProcessOutcome, string, error) 
 	return process, outcome, nil
 }
 
-func scanEventRecords(reader *bufio.Reader, c *evidenceCursor, size int64, budget, limit int, out *EventsPage) error {
+func scanEventRecords(reader *bufio.Reader, c *evidenceCursor, size int64, budget, limit int, tailMode bool, kindFilter string, out *EventsPage) error {
+	var allowedKinds []string
+	if kindFilter != "" {
+		for _, k := range strings.Split(kindFilter, ",") {
+			k = strings.TrimSpace(strings.ToLower(k))
+			if k != "" {
+				allowedKinds = append(allowedKinds, k)
+			}
+		}
+	}
+	matchesFilter := func(entry EventEntry) bool {
+		if len(allowedKinds) == 0 {
+			return true
+		}
+		for _, k := range allowedKinds {
+			if strings.EqualFold(entry.Kind, k) {
+				return true
+			}
+			if k == "tool" && (strings.EqualFold(entry.StepType, "tool") || strings.EqualFold(entry.Kind, "tool")) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var allEntries []EventEntry
 	var readBytes int64
 	used := 1 // Array brackets and separators add one byte per entry plus one.
-	for scanned := 0; scanned < limit && c.Offset < size && readBytes < maxJournalRecord; scanned++ {
+	for (tailMode || len(out.Events) < limit) && c.Offset < size && readBytes < maxJournalRecord {
 		line, recordBytes, readErr := readJournalLine(reader)
 		readBytes += recordBytes
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
@@ -457,6 +484,15 @@ func scanEventRecords(reader *bufio.Reader, c *evidenceCursor, size int64, budge
 			c.Offset += int64(len(line))
 			continue
 		}
+		if !matchesFilter(entry) {
+			c.Offset += int64(len(line))
+			continue
+		}
+		if tailMode {
+			allEntries = append(allEntries, entry)
+			c.Offset += int64(len(line))
+			continue
+		}
 		encoded, _ := json.Marshal(entry)
 		if len(encoded) >= budget-used && !entry.PayloadOmitted {
 			entry.Payload, entry.PayloadOmitted = nil, true
@@ -473,6 +509,28 @@ func scanEventRecords(reader *bufio.Reader, c *evidenceCursor, size int64, budge
 		out.Events = append(out.Events, entry)
 		used += len(encoded) + 1
 		c.Offset += int64(len(line))
+	}
+	if tailMode {
+		if len(allEntries) > limit {
+			allEntries = allEntries[len(allEntries)-limit:]
+		}
+		// Bound to budget from the end
+		tailUsed := 1
+		var kept []EventEntry
+		for i := len(allEntries) - 1; i >= 0; i-- {
+			entry := allEntries[i]
+			encoded, _ := json.Marshal(entry)
+			if len(encoded) >= budget-tailUsed && !entry.PayloadOmitted {
+				entry.Payload, entry.PayloadOmitted = nil, true
+				encoded, _ = json.Marshal(entry)
+			}
+			if tailUsed+len(encoded)+1 > budget {
+				break
+			}
+			kept = append([]EventEntry{entry}, kept...)
+			tailUsed += len(encoded) + 1
+		}
+		out.Events = kept
 	}
 	return nil
 }

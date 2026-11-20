@@ -94,6 +94,7 @@ type StepUpdate struct {
 	StepType        string  `json:"step_type,omitempty"`
 	TextDelta       string  `json:"text_delta,omitempty"`
 	DurationSeconds float64 `json:"duration_seconds,omitempty"`
+	ToolName        string  `json:"tool_name,omitempty"`
 	Usage           *Usage  `json:"usage,omitempty"`
 }
 
