@@ -41,6 +41,7 @@ type Manager struct {
 	daemonRestartMu     sync.Mutex
 	lastDaemonRestart   time.Time
 	restartDaemonCmd    func(context.Context, func(context.Context) error) (bool, error)
+	admitMu             sync.Mutex
 	idemMu              sync.Mutex
 	idemKeys            map[string]bool // short-lived in-process idempotency claims; cross-process half lives in xlock
 
@@ -165,6 +166,7 @@ type StartRequest struct {
 	JSONSchema        string   // optional; --json-schema <inline schema or path>, constrains the final stream-json result
 	IdempotencyKey    string   // optional; retry token used only by agy-mcp, never forwarded to agy
 	Priority          string   // optional; "optional" lets StartJob refuse the run when the model's quota group is low (see checkPriority); never forwarded to agy and not part of the request key
+	WorkspaceLock     string   // optional; "auto" (default: exclusive on Git worktrees, unlocked outside Git), "exclusive", or "shared"; admission policy only, not forwarded to agy or part of request key
 	ContinueLatest    bool     // resolve cwd's latest conversation before the run
 	Cwd               string   // optional; defaults to process cwd
 	Timeout           time.Duration
@@ -448,6 +450,76 @@ func (m *Manager) AwaitConversationID(ctx context.Context, job Job) string {
 	}
 }
 
+type liveJobScan struct {
+	Count            int
+	ConversationBusy bool
+	WorkspaceBusy    bool
+	BlockingJobID    string
+}
+
+// scanLiveJobs scans the shared job store for currently running jobs, counting
+// them across all sibling processes and checking conversation and workspace
+// lock conflicts in a single pass.
+func (m *Manager) scanLiveJobs(convID, reqCwd, wsKey, wsMode string) (liveJobScan, error) {
+	var res liveJobScan
+	if m.store == nil {
+		return res, nil
+	}
+	ids, err := m.store.List()
+	if err != nil {
+		// Fail closed, like admit and RestoreGate. Without a scan there is no way
+		// to know live concurrency, conversation activity, or workspace locks.
+		return res, fmt.Errorf("scan jobs for live admission checks: %w", err)
+	}
+	for _, id := range ids {
+		meta, err := m.store.Load(id)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			// One unreadable job dir must not refuse every job forever, so
+			// this skips rather than failing closed; log it, because the skip is a
+			// hole in the check and a silent one would be indistinguishable from a
+			// clean state.
+			log.Printf("live job scan: skipping job %s with unreadable meta: %v", id, err)
+			continue
+		}
+		if _, terminal := m.store.ExitCode(id); terminal {
+			continue
+		}
+		if !m.processAlive(meta) {
+			continue
+		}
+		res.Count++
+		if convID != "" {
+			if meta.ConversationID == convID {
+				res.ConversationBusy = true
+			} else {
+				// A fresh run's id lives only in progress.json; meta never learns it.
+				dir, derr := m.store.Dir(id)
+				if derr != nil {
+					log.Printf("conversation check: skipping job %s with unusable dir: %v", id, derr)
+				} else if p, ok := jobstore.ReadProgressDir(dir); ok && p.ConversationID == convID {
+					res.ConversationBusy = true
+				}
+			}
+		}
+		if (reqCwd != "" || wsKey != "") &&
+			workspaceLocksConflict(meta.Cwd, meta.WorkspaceLockKey, meta.WorkspaceLockMode, reqCwd, wsKey, wsMode) {
+			res.WorkspaceBusy = true
+			if res.BlockingJobID == "" {
+				res.BlockingJobID = id
+			}
+		}
+	}
+	return res, nil
+}
+
+func (m *Manager) countLiveJobs() (int, error) {
+	scan, err := m.scanLiveJobs("", "", "", "")
+	return scan.Count, err
+}
+
 // conversationLive reports whether some running job is already driving convID.
 //
 // The gate key alone cannot answer this. A fresh run keys on nothing (agy has
@@ -458,54 +530,21 @@ func (m *Manager) AwaitConversationID(ctx context.Context, job Job) string {
 // nobody holds, putting two agy sessions on one conversation: exactly the
 // session-lock hang the gate exists to prevent.
 //
-// A scan is affordable here because it runs only on the continuation path, over
-// jobs bounded by JobTTL. An unreadable job is skipped rather than treated as a
-// match: refusing every continuation because one unrelated job dir is corrupt
-// would be worse than the narrow race this closes.
+// A scan is affordable here because it runs over jobs bounded by JobTTL.
+// An unreadable job is skipped rather than treated as a match: refusing every
+// continuation because one unrelated job dir is corrupt would be worse than the
+// narrow race this closes.
 func (m *Manager) conversationLive(convID string) (bool, error) {
 	if convID == "" {
 		// Every fresh job has an empty conversation id, so an empty query would
-		// match all of them and refuse every run. Only the continuation path calls
-		// this, but the guard belongs with the function rather than its caller.
+		// match all of them and refuse every run.
 		return false, nil
 	}
-	ids, err := m.store.List()
+	scan, err := m.scanLiveJobs(convID, "", "", "")
 	if err != nil {
-		// Fail closed, like admit and RestoreGate. Without a scan there is no way
-		// to know whether the conversation is busy, and guessing "idle" admits the
-		// second session this check exists to prevent.
 		return false, fmt.Errorf("scan jobs to check whether conversation %s is already running: %w", convID, err)
 	}
-	for _, id := range ids {
-		meta, err := m.store.Load(id)
-		if err != nil {
-			// One unreadable job dir must not refuse every continuation forever, so
-			// this skips rather than failing closed; log it, because the skip is a
-			// hole in the check and a silent one would be indistinguishable from a
-			// conversation that really is idle.
-			log.Printf("conversation check: skipping job %s with unreadable meta: %v", id, err)
-			continue
-		}
-		if _, terminal := m.store.ExitCode(id); terminal {
-			continue
-		}
-		if !m.processAlive(meta) {
-			continue
-		}
-		if meta.ConversationID == convID {
-			return true, nil
-		}
-		// A fresh run's id lives only in progress.json; meta never learns it.
-		dir, err := m.store.Dir(id)
-		if err != nil {
-			log.Printf("conversation check: skipping job %s with unusable dir: %v", id, err)
-			continue
-		}
-		if p, ok := jobstore.ReadProgressDir(dir); ok && p.ConversationID == convID {
-			return true, nil
-		}
-	}
-	return false, nil
+	return scan.ConversationBusy, nil
 }
 
 // findIdempotentJob returns the existing job bound to req.IdempotencyKey. The
@@ -576,6 +615,12 @@ func (m *Manager) normalizeRequest(req StartRequest) (StartRequest, error) {
 	req.TaskLabel = strings.TrimSpace(req.TaskLabel)
 	if !utf8.ValidString(req.TaskLabel) || utf8.RuneCountInString(req.TaskLabel) > 128 || strings.IndexFunc(req.TaskLabel, unicode.IsControl) >= 0 {
 		return StartRequest{}, fmt.Errorf("task_label must contain at most 128 characters and no control characters")
+	}
+	req.WorkspaceLock = strings.TrimSpace(req.WorkspaceLock)
+	switch req.WorkspaceLock {
+	case "", WorkspaceLockAuto, WorkspaceLockExclusive, WorkspaceLockShared:
+	default:
+		return StartRequest{}, fmt.Errorf("invalid workspace_lock %q: want %s, %s, or %s", req.WorkspaceLock, WorkspaceLockAuto, WorkspaceLockExclusive, WorkspaceLockShared)
 	}
 	cwd := strings.TrimSpace(req.Cwd)
 	if cwd == "" {
@@ -736,18 +781,33 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	}
 	defer releaseLaunch()
 
-	// Refuse a continuation of a conversation some running job already drives.
-	// The gate covers two runs that both name the conversation up front; this
-	// covers the case it cannot see, a still-running fresh run that agy has since
-	// named. Checked before admission so a refusal burns no concurrency slot.
-	if req.ConversationID != "" {
-		live, err := m.conversationLive(req.ConversationID)
-		if err != nil {
-			return Job{}, err
+	// Serialize shared-store admission across sibling agy-mcp processes so
+	// live-job cap, conversation busy, workspace lock checks, and durable PID
+	// publication happen atomically.
+	releaseAdmit, err := m.acquireAdmissionLock()
+	if err != nil {
+		return Job{}, err
+	}
+	admitReleased := false
+	defer func() {
+		if !admitReleased {
+			releaseAdmit()
 		}
-		if live {
-			return Job{}, refusedStart("conversation_busy", "wait_for_conversation", true, fmt.Errorf("another agy job is already running on conversation %s; wait for it to finish or start a fresh run instead", req.ConversationID))
-		}
+	}()
+
+	wsKey, wsMode := resolveWorkspaceLock(req.Cwd, req.WorkspaceLock)
+	live, err := m.scanLiveJobs(req.ConversationID, req.Cwd, wsKey, wsMode)
+	if err != nil {
+		return Job{}, err
+	}
+	if live.ConversationBusy {
+		return Job{}, refusedStart("conversation_busy", "wait_for_conversation", true, fmt.Errorf("another agy job is already running on conversation %s; wait for it to finish or start a fresh run instead", req.ConversationID))
+	}
+	if live.WorkspaceBusy {
+		return Job{}, refusedStart("workspace_busy", "wait_for_workspace", true, fmt.Errorf("another agy job (%s) is already running in workspace %s; wait for it to finish, use a separate worktree, or pass workspace_lock \"shared\" for concurrent read-only runs", live.BlockingJobID, req.Cwd))
+	}
+	if live.Count >= m.gate.cap() {
+		return Job{}, refusedStart("capacity_exceeded", "wait_for_capacity", true, fmt.Errorf("agy-mcp is at its shared concurrency cap of %d running job(s); retry once one finishes", m.gate.cap()))
 	}
 
 	key := keyFor(req)
@@ -764,7 +824,7 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	case acquireKeyBusy:
 		return Job{}, refusedStart("conversation_busy", "wait_for_conversation", true, fmt.Errorf("another agy job is already running on conversation %s; wait for it to finish or start a fresh run instead", req.ConversationID))
 	case acquireAtCap:
-		return Job{}, refusedStart("capacity_exceeded", "wait_for_capacity", true, fmt.Errorf("agy-mcp is at its concurrency cap of %d running job(s); retry once one finishes", m.gate.cap()))
+		return Job{}, refusedStart("capacity_exceeded", "wait_for_capacity", true, fmt.Errorf("agy-mcp is at its shared concurrency cap of %d running job(s); retry once one finishes", m.gate.cap()))
 	default:
 		// Fail closed: a future acquireOutcome must never fall through and start a
 		// job without a reserved slot or key.
@@ -779,24 +839,26 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	gitBranch, gitHead, gitDirty := DetectGitMetadata(req.Cwd)
 	meta := jobstore.Meta{
 		ExpectedGitBranch: req.ExpectedGitBranch, ExpectedGitHead: req.ExpectedGitHead,
-		TaskLabel:      req.TaskLabel,
-		ArtifactDirs:   req.ArtifactDirs,
-		ID:             id,
-		AgyPath:        agy,
-		Args:           args,
-		Cwd:            req.Cwd,
-		ExecutionCwd:   req.Cwd,
-		GitBranch:      gitBranch,
-		GitHead:        gitHead,
-		GitDirty:       gitDirty,
-		Model:          req.Model,
-		ConversationID: req.ConversationID,
-		Cloud:          cloud,
-		IdempotencyKey: req.IdempotencyKey,
-		Prompt:         req.Prompt,
-		StartedAt:      time.Now().UTC(),
-		BootID:         readBootID(),
-		Timeout:        req.Timeout,
+		TaskLabel:         req.TaskLabel,
+		ArtifactDirs:      req.ArtifactDirs,
+		ID:                id,
+		AgyPath:           agy,
+		Args:              args,
+		Cwd:               req.Cwd,
+		ExecutionCwd:      req.Cwd,
+		GitBranch:         gitBranch,
+		GitHead:           gitHead,
+		GitDirty:          gitDirty,
+		Model:             req.Model,
+		ConversationID:    req.ConversationID,
+		WorkspaceLockKey:  wsKey,
+		WorkspaceLockMode: wsMode,
+		Cloud:             cloud,
+		IdempotencyKey:    req.IdempotencyKey,
+		Prompt:            req.Prompt,
+		StartedAt:         time.Now().UTC(),
+		BootID:            readBootID(),
+		Timeout:           req.Timeout,
 	}
 	if req.IdempotencyKey != "" {
 		meta.RequestKey = requestKey(req)
@@ -826,8 +888,12 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		m.releaseKey(key)
 		return Job{}, err
 	}
-	// Release after the PID rewrite, before releasing the idempotency claim.
-	defer func() { _ = admission.Close() }()
+	// Release after the PID rewrite, before releasing the admission and idempotency claims.
+	defer func() {
+		if admission != nil {
+			_ = admission.Close()
+		}
+	}()
 	// Capture a handle to the supervisor's process tree so the record-pid failure
 	// path below can terminate it (and any agy it already spawned) as a unit.
 	// killOnClose=false: closing the handle on manager exit must NOT kill the tree,
@@ -881,6 +947,14 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		m.abortSpawn(cmd, grp, id, key, releaseIdem)
 		return Job{}, indeterminateStart(id, fmt.Errorf("record supervisor pid: %w", err))
 	}
+	// Release the supervisor's admission pipe while still holding the shared
+	// admission lock so any subsequent sibling scan sees durable PID metadata.
+	if admission != nil {
+		_ = admission.Close()
+		admission = nil
+	}
+	releaseAdmit()
+	admitReleased = true
 	// Wait for the supervisor in the background. cmd.Wait returns exactly when
 	// the supervisor (and thus the job) exits, so this both reaps it (no zombie)
 	// and releases the gate slot at the precise moment the job ends, with no

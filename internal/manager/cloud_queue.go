@@ -14,6 +14,11 @@ import (
 	"github.com/tphakala/agy-mcp/v2/internal/protohelper"
 )
 
+const (
+	cloudMaxAttempts     = 10
+	cloudMaxBackoffShift = 6
+)
+
 type cloudJob struct {
 	meta    jobstore.Meta
 	dir     string
@@ -26,7 +31,7 @@ type cloudLocalConversation struct {
 	revision                   jobstore.CloudRevision
 }
 
-func (m *Manager) cloudLocalConversation(ctx context.Context, id string, cli daemonConversation, pinned jobstore.CloudRevision) (cloudLocalConversation, error) {
+func (m *Manager) cloudLocalConversation(ctx context.Context, id string, cli, daemon daemonConversation, pinned jobstore.CloudRevision) (cloudLocalConversation, error) {
 	var local cloudLocalConversation
 	if !adoptionConversationID.MatchString(id) {
 		return local, fmt.Errorf("invalid conversation identifier")
@@ -73,13 +78,24 @@ func (m *Manager) cloudLocalConversation(ctx context.Context, id string, cli dae
 		return local, fmt.Errorf("trajectory is older than the revision recorded for the job")
 	}
 	local.revision.Steps = steps
-	for _, candidate := range []jobstore.CloudRevision{
+	candidates := []jobstore.CloudRevision{
 		{Modified: summaryTime, Steps: summarySteps},
 		{Modified: cli.revision.modified, Steps: cli.revision.steps},
+		{Modified: daemon.revision.modified, Steps: daemon.revision.steps},
 		pinned,
-	} {
+	}
+	for _, candidate := range candidates {
 		if candidate.Steps == steps && candidate.Modified.After(local.revision.Modified) {
 			local.revision.Modified = candidate.Modified
+		}
+	}
+	if local.revision.Modified.IsZero() && steps > 0 {
+		// AGY can flush trajectory steps without advancing the summary row.
+		// Accept the newest lower-bound summary timestamp at or below steps.
+		for _, candidate := range candidates {
+			if candidate.Steps <= steps && !candidate.Modified.IsZero() && candidate.Modified.After(local.revision.Modified) {
+				local.revision.Modified = candidate.Modified
+			}
 		}
 	}
 	if local.revision.Modified.IsZero() || local.revision.Modified.Before(pinned.Modified) {
@@ -97,7 +113,8 @@ func (m *Manager) cloudContinuation(ctx context.Context, id string, intent *jobs
 		return refusedStart("conversation_busy", "wait_for_conversation", true, fmt.Errorf("conversation %s has a job awaiting cloud sync", id))
 	}
 	cli, _ := readConversationSummaries(filepath.Join(filepath.Dir(m.conversationsDBPath), cliSummariesFile))
-	local, err := m.cloudLocalConversation(ctx, id, cli[id], jobstore.CloudRevision{})
+	daemon, _ := readDaemonConversations(m.conversationsDBPath)
+	local, err := m.cloudLocalConversation(ctx, id, cli[id], daemon[id], jobstore.CloudRevision{})
 	if err != nil {
 		return refusedStart("cloud_conversation_unavailable", "inspect_conversation", true, err)
 	}
@@ -198,8 +215,15 @@ func (j *cloudJob) write(state, reason string, now time.Time) error {
 	j.receipt.State, j.receipt.Reason = state, reason
 	switch state {
 	case jobstore.CloudUnavailable:
-		j.receipt.Attempts = min(j.receipt.Attempts+1, 6)
-		j.receipt.RetryAt = now.Add(time.Second << j.receipt.Attempts)
+		j.receipt.Attempts++
+		if j.receipt.Attempts >= cloudMaxAttempts {
+			j.receipt.State = jobstore.CloudFailed
+			j.receipt.SettledAt = now.UTC()
+			j.receipt.RetryAt = time.Time{}
+		} else {
+			shift := min(j.receipt.Attempts, cloudMaxBackoffShift)
+			j.receipt.RetryAt = now.Add(time.Second << shift)
+		}
 	case jobstore.CloudConfirmed, jobstore.CloudFailed:
 		j.receipt.SettledAt = now.UTC()
 		j.receipt.RetryAt = time.Time{}
@@ -210,8 +234,17 @@ func (j *cloudJob) write(state, reason string, now time.Time) error {
 }
 
 func (j *cloudJob) unavailable(now time.Time, reason string, err error) error {
-	log.Printf("cloud sync job %s conversation %s: %s: %v", j.meta.ID, j.receipt.ConversationID, reason, err)
-	return j.write(jobstore.CloudUnavailable, reason, now)
+	if writeErr := j.write(jobstore.CloudUnavailable, reason, now); writeErr != nil {
+		log.Printf("cloud sync job %s conversation %s: %s: %v", j.meta.ID, j.receipt.ConversationID, reason, err)
+		return writeErr
+	}
+	if j.receipt.State == jobstore.CloudFailed {
+		log.Printf("cloud sync job %s conversation %s settled as failed after %d attempts (%s): %v",
+			j.meta.ID, j.receipt.ConversationID, j.receipt.Attempts, reason, err)
+	} else {
+		log.Printf("cloud sync job %s conversation %s: %s: %v", j.meta.ID, j.receipt.ConversationID, reason, err)
+	}
+	return nil
 }
 
 func (j cloudJob) target() daemonConversation {
@@ -228,7 +261,7 @@ func cloudMatches(entry, target daemonConversation) bool {
 
 // stageCloudJob persists the job's exact target before a daemon shutdown can
 // replay an older local summary. Only a durable receipt enters a batch.
-func (m *Manager) stageCloudJob(ctx context.Context, j *cloudJob, cli map[string]daemonConversation) (bool, error) {
+func (m *Manager) stageCloudJob(ctx context.Context, j *cloudJob, cli, daemon map[string]daemonConversation) (bool, error) {
 	now := m.now()
 	status, err := m.Status(j.meta.ID)
 	if err != nil {
@@ -247,13 +280,13 @@ func (m *Manager) stageCloudJob(ctx context.Context, j *cloudJob, cli map[string
 		return false, j.write(jobstore.CloudFailed, "conversation_id_mismatch", now)
 	}
 	j.receipt.ConversationID = id
-	local, err := m.cloudLocalConversation(ctx, id, cli[id], j.receipt.Revision)
+	local, err := m.cloudLocalConversation(ctx, id, cli[id], daemon[id], j.receipt.Revision)
 	if err != nil {
 		return false, j.unavailable(now, "conversation_revision_unavailable", err)
 	}
 	baseline := j.meta.Cloud.Baseline
 	if status.State == StateDone && !baseline.Modified.IsZero() &&
-		(!local.revision.Modified.After(baseline.Modified) || local.revision.Steps <= baseline.Steps) {
+		(local.revision.Steps <= baseline.Steps || local.revision.Modified.Before(baseline.Modified)) {
 		return false, j.unavailable(now, "new_revision_pending", fmt.Errorf("continuation has not published a newer trajectory"))
 	}
 	if err := m.checkCloudProjectMove(local, j.meta.Cloud.ProjectID); err != nil {

@@ -71,15 +71,16 @@ func assertRunChoicesAndDefaults(t *testing.T, schema *jsonschema.Schema) {
 		t.Errorf("require project and allow an omitted title, got required=%v", schema.Required)
 	}
 	for field, want := range map[string][]any{
-		"mode":     {"", "accept-edits", "auto"},
-		"effort":   {"", "low", "medium", "high", "xhigh", "max"},
-		"priority": {"", "normal", "optional"},
+		"mode":           {"", "accept-edits", "auto"},
+		"effort":         {"", "low", "medium", "high", "xhigh", "max"},
+		"priority":       {"", "normal", "optional"},
+		"workspace_lock": {"", "auto", "exclusive", "shared"},
 	} {
 		if got := schema.Properties[field].Enum; !reflect.DeepEqual(got, want) {
 			t.Errorf("%s enum = %v, want %v", field, got, want)
 		}
 	}
-	for field, want := range map[string]string{"priority": `"normal"`, "sandbox": "false", "continue_latest": "false", "project_rules": "true"} {
+	for field, want := range map[string]string{"priority": `"normal"`, "workspace_lock": `"auto"`, "sandbox": "false", "continue_latest": "false", "project_rules": "true"} {
 		if got := string(schema.Properties[field].Default); got != want {
 			t.Errorf("%s default = %s, want %s", field, got, want)
 		}

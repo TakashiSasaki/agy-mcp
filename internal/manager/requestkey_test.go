@@ -113,7 +113,7 @@ func TestRequestKeyCoversEveryRequestField(t *testing.T) {
 	// discovery metadata. Priority is
 	// deliberately not identity: it does not change what agy runs, and hashing it
 	// would make a retry that flips priority look like a different request.
-	exempt := map[string]bool{"IdempotencyKey": true, "Priority": true, "TaskLabel": true}
+	exempt := map[string]bool{"IdempotencyKey": true, "Priority": true, "TaskLabel": true, "WorkspaceLock": true}
 	for f := range reflect.TypeFor[StartRequest]().Fields() {
 		r := base
 		v := reflect.ValueOf(&r).Elem().FieldByIndex(f.Index)

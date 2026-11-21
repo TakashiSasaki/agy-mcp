@@ -220,3 +220,158 @@ func TestCloudProjectAndTitleBindIdempotency(t *testing.T) {
 		}
 	}
 }
+
+func TestCloudWorkerReconcilesLaggingSummaryFromTrajectory(t *testing.T) {
+	m, db := testCloudWorker(t)
+	now := time.Now().UTC()
+	m.now = func() time.Time { return now }
+	summaryMod := now.Add(-2 * time.Minute)
+	const cid = "lagging-summary-conv"
+
+	trajectory := testAdoptionTrajectory(t, m.cfg.StateDir, cid)
+	if _, err := trajectory.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY); INSERT INTO steps VALUES (0), (1), (2)"); err != nil {
+		t.Fatal(err)
+	}
+	// Summary table and CLI snapshot are behind trajectory (2 steps vs 3 steps).
+	if _, err := db.Exec("INSERT INTO conversation_summaries VALUES (?, 'Lagging Title', 'Preview', 2, ?, 'IDLE', 0, 'default-cli-project')",
+		cid, summaryMod.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	staleSnap := testDaemonConversation(cid, "default-cli-project", "old", conversationRevision{modified: summaryMod, steps: 2})
+	for _, name := range []string{cliSummariesFile, daemonSummariesFile} {
+		if err := os.WriteFile(filepath.Join(m.cfg.StateDir, name), staleSnap, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dir := testCloudTerminalJob(t, m, "job-lag", cid, "Lagging Title")
+	restarts := 0
+	m.restartDaemonCmd = func(ctx context.Context, prepare func(context.Context) error) (bool, error) {
+		restarts++
+		if err := prepare(ctx); err != nil {
+			return false, err
+		}
+		fresh := testDaemonConversation(cid, workerTestProject, "Lagging Title", conversationRevision{modified: summaryMod, steps: 3})
+		return true, os.WriteFile(filepath.Join(m.cfg.StateDir, daemonSummariesFile), fresh, 0o600)
+	}
+
+	if drain, err := m.cloudRound(t.Context()); err != nil || drain {
+		t.Fatalf("cloudRound: drain=%v err=%v", drain, err)
+	}
+	receipt, err := jobstore.ReadCloudSync(dir)
+	if err != nil || receipt.State != jobstore.CloudConfirmed || receipt.Revision.Steps != 3 || restarts != 1 {
+		t.Fatalf("expected confirmation at 3 trajectory steps after 1 restart, got receipt=%+v restarts=%d err=%v", receipt, restarts, err)
+	}
+}
+
+func TestCloudContinuationUsesDaemonSnapshotWhenSummaryLags(t *testing.T) {
+	m, db := testCloudWorker(t)
+	now := time.Now().UTC()
+	staleMod := now.Add(-5 * time.Minute)
+	daemonMod := now.Add(-1 * time.Minute)
+	const cid = "daemon-ahead-conv"
+
+	trajectory := testAdoptionTrajectory(t, m.cfg.StateDir, cid)
+	if _, err := trajectory.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY); INSERT INTO steps VALUES (0), (1), (2)"); err != nil {
+		t.Fatal(err)
+	}
+	// SQLite summary and CLI snapshot are stale at 1 step; daemon snapshot matches 3 steps.
+	if _, err := db.Exec("INSERT INTO conversation_summaries VALUES (?, 'Title', 'Preview', 1, ?, 'IDLE', 0, ?)",
+		cid, staleMod.Format(time.RFC3339Nano), workerTestProject); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(m.cfg.StateDir, cliSummariesFile),
+		testDaemonConversation(cid, workerTestProject, "Title", conversationRevision{modified: staleMod, steps: 1}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(m.cfg.StateDir, daemonSummariesFile),
+		testDaemonConversation(cid, workerTestProject, "Title", conversationRevision{modified: daemonMod, steps: 3}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	intent := &jobstore.CloudIntent{ProjectID: workerTestProject, Title: "Follow up"}
+	if err := m.cloudContinuation(t.Context(), cid, intent); err != nil {
+		t.Fatalf("cloudContinuation failed despite matching daemon snapshot: %v", err)
+	}
+	if intent.Baseline.Steps != 3 || !intent.Baseline.Modified.Equal(daemonMod) {
+		t.Fatalf("baseline = %+v, want steps=3 modified=%v", intent.Baseline, daemonMod)
+	}
+}
+
+func TestCloudWorkerSettlesAfterMaxRetryAttempts(t *testing.T) {
+	m, _ := testCloudWorker(t)
+	now := time.Now().UTC()
+	m.now = func() time.Time { return now }
+	const cid = "missing-summary-conv"
+	dir := testCloudTerminalJob(t, m, "job-settle", cid, "Title")
+
+	for attempt := 1; attempt <= cloudMaxAttempts; attempt++ {
+		if _, err := m.cloudRound(t.Context()); err != nil {
+			t.Fatalf("attempt %d: cloudRound returned error %v", attempt, err)
+		}
+		receipt, err := jobstore.ReadCloudSync(dir)
+		if err != nil {
+			t.Fatalf("attempt %d: ReadCloudSync: %v", attempt, err)
+		}
+		if attempt < cloudMaxAttempts {
+			if receipt.State != jobstore.CloudUnavailable || receipt.Settled() || receipt.RetryAt.IsZero() {
+				t.Fatalf("attempt %d: expected retrying unavailable receipt, got %+v", attempt, receipt)
+			}
+			now = receipt.RetryAt.Add(time.Second)
+		} else {
+			if receipt.State != jobstore.CloudFailed || !receipt.Settled() || receipt.SettledAt.IsZero() || !receipt.RetryAt.IsZero() || receipt.Attempts != cloudMaxAttempts {
+				t.Fatalf("final attempt %d: expected settled failed receipt, got %+v", attempt, receipt)
+			}
+		}
+	}
+
+	// Settled failed receipts become eligible for GC once past TTL.
+	if m.gcEvaluate(m.loadJob("job-settle"), now.Add(time.Minute)) != true {
+		t.Fatal("GC should collect settled failed cloud sync job past TTL")
+	}
+}
+
+func TestCloudWorkerDoesNotHoldDrainLockForRetryingUnavailableJob(t *testing.T) {
+	m, _ := testCloudWorker(t)
+	now := time.Now().UTC()
+	m.now = func() time.Time { return now }
+
+	// Active running job (live PID = current process) so cloudJobs reports active=true.
+	ticks, ok := readStartTimeTicks(os.Getpid())
+	if !ok || readBootID() == "" {
+		t.Skip("process identity unavailable")
+	}
+	if _, err := m.store.Create(jobstore.Meta{
+		ID:             "live-job",
+		PID:            os.Getpid(),
+		StartTimeTicks: ticks,
+		BootID:         readBootID(),
+		StartedAt:      now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Retrying unavailable job older than cloudDrainAfter must NOT trigger drain lock.
+	retryDir := testCloudTerminalJob(t, m, "retry-job", "conv-retry", "Retry")
+	if err := jobstore.WriteCloudSync(retryDir, jobstore.CloudSync{
+		State:          jobstore.CloudUnavailable,
+		Reason:         "conversation_revision_unavailable",
+		ConversationID: "conv-retry",
+		Attempts:       1,
+		RetryAt:        now.Add(-time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if drain, err := m.cloudRound(t.Context()); err != nil || drain {
+		t.Fatalf("retrying unavailable job must not hold drain lock while active job runs: drain=%v err=%v", drain, err)
+	}
+
+	// A fresh pending job (Attempts == 0) older than cloudDrainAfter DOES trigger drain.
+	freshDir := testCloudTerminalJob(t, m, "fresh-pending", "conv-fresh", "Fresh")
+	if err := os.Chtimes(filepath.Join(freshDir, jobstore.ExitCodeFile), now.Add(-2*time.Minute), now.Add(-2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if drain, err := m.cloudRound(t.Context()); err != nil || !drain {
+		t.Fatalf("fresh pending job past cloudDrainAfter should hold drain lock: drain=%v err=%v", drain, err)
+	}
+}

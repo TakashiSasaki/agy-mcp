@@ -248,7 +248,7 @@ func (entry *requestLogEntry) addStartError(structured any) {
 		return
 	}
 	switch output.Code {
-	case startInvalidArgument, "workspace_unavailable", "workspace_mismatch",
+	case startInvalidArgument, "workspace_unavailable", "workspace_mismatch", "workspace_busy",
 		"conversation_busy", "conversation_cache_unavailable", "capacity_exceeded",
 		"idempotency_conflict", "idempotency_in_progress", "agy_unavailable",
 		"quota_low", "quota_mapping_unknown", "unsupported_platform",
@@ -261,7 +261,7 @@ func (entry *requestLogEntry) addStartError(structured any) {
 		}
 		switch output.NextAction {
 		case "change_request", "skip_optional", "select_model", "wait_for_capacity",
-			"wait_for_conversation", "retry_same_request", "inspect_before_retry",
+			"wait_for_conversation", "wait_for_workspace", "retry_same_request", "inspect_before_retry",
 			"check_configuration", "change_environment":
 			entry.NextAction = output.NextAction
 		}

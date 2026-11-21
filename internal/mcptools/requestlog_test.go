@@ -456,31 +456,38 @@ func TestRequestLoggingErrorCategory(t *testing.T) {
 
 func TestRequestLoggingStartErrorDiagnostics(t *testing.T) {
 	t.Parallel()
-	var buf bytes.Buffer
-	wrapped := requestLoggingMiddleware(log.New(&buf, "", 0))(func(context.Context, string, mcp.Request) (mcp.Result, error) {
-		payload, _ := json.Marshal(startErrorOutput{
-			StartErrorCode: "cloud_sync_unavailable",
-			NextAction:     "check_configuration",
-			QuotaGroup:     "gemini-flash",
-			JobID:          requestLogTestJobID,
-			JobStarted:     new(false),
+	for _, tc := range []struct {
+		code, action, group string
+	}{
+		{"cloud_sync_unavailable", "check_configuration", "gemini-flash"},
+		{"workspace_busy", "wait_for_workspace", ""},
+	} {
+		var buf bytes.Buffer
+		wrapped := requestLoggingMiddleware(log.New(&buf, "", 0))(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+			payload, _ := json.Marshal(startErrorOutput{
+				StartErrorCode: tc.code,
+				NextAction:     tc.action,
+				QuotaGroup:     tc.group,
+				JobID:          requestLogTestJobID,
+				JobStarted:     new(false),
+			})
+			return &mcp.CallToolResult{
+				IsError:           true,
+				StructuredContent: json.RawMessage(payload),
+			}, nil
 		})
-		return &mcp.CallToolResult{
-			IsError:           true,
-			StructuredContent: json.RawMessage(payload),
-		}, nil
-	})
-	_, err := wrapped(t.Context(), "tools/call", &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: toolAgyRun}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	entries := readRequestLogs(t, &buf)
-	if len(entries) != 2 {
-		t.Fatalf("got %d records, want 2", len(entries))
-	}
-	done := entries[1]
-	if done.StartErrorCode != "cloud_sync_unavailable" || done.NextAction != "check_configuration" || done.QuotaGroup != "gemini-flash" {
-		t.Fatalf("unexpected start error diagnostics: %+v", done)
+		_, err := wrapped(t.Context(), "tools/call", &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: toolAgyRun}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := readRequestLogs(t, &buf)
+		if len(entries) != 2 {
+			t.Fatalf("got %d records, want 2", len(entries))
+		}
+		done := entries[1]
+		if done.StartErrorCode != tc.code || done.NextAction != tc.action || done.QuotaGroup != tc.group {
+			t.Fatalf("unexpected start error diagnostics for %s: %+v", tc.code, done)
+		}
 	}
 }
 

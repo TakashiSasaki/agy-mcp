@@ -15,9 +15,18 @@ import (
 
 const (
 	cloudPollInterval = 2 * time.Second
-	cloudDrainAfter   = 15 * time.Second
+	cloudDrainAfter   = 60 * time.Second
 	cloudCooldown     = 15 * time.Second
 )
+
+func canDrainCloudJob(j cloudJob, now time.Time) bool {
+	// Retrying jobs wait opportunistically for natural idleness instead of
+	// holding the profile admission lock and blocking new work from other agents.
+	if j.receipt.State == jobstore.CloudUnavailable || j.receipt.Attempts > 0 {
+		return false
+	}
+	return !j.ended.IsZero() && now.Sub(j.ended) >= cloudDrainAfter
+}
 
 // RunCloudSyncWorker reconciles the shared job store independently of MCP
 // connections. The profile lease allows one worker even if another job store
@@ -69,6 +78,7 @@ func (m *Manager) RunCloudSyncWorker(ctx context.Context) error {
 	ticker := time.NewTicker(cloudPollInterval)
 	defer ticker.Stop()
 	var gate *os.File
+	draining := false
 	defer func() {
 		if gate != nil {
 			_ = gate.Close()
@@ -89,7 +99,16 @@ func (m *Manager) RunCloudSyncWorker(ctx context.Context) error {
 			if err != nil && ctx.Err() == nil {
 				log.Printf("cloud sync worker: %v", err)
 			}
-			if !drain || err != nil {
+			if drain && err == nil {
+				if !draining {
+					draining = true
+					log.Print("cloud sync worker holding admission lock to drain pending cloud sync")
+				}
+			} else {
+				if draining {
+					draining = false
+					log.Print("cloud sync worker released admission drain lock")
+				}
 				_ = gate.Close()
 				gate = nil
 			}
@@ -130,7 +149,7 @@ func (m *Manager) cloudRound(ctx context.Context) (drain bool, err error) {
 	}
 	if active {
 		for i := range jobs {
-			if !jobs[i].ended.IsZero() && m.now().Sub(jobs[i].ended) >= cloudDrainAfter {
+			if canDrainCloudJob(jobs[i], m.now()) {
 				return true, nil
 			}
 		}
@@ -161,7 +180,7 @@ func (m *Manager) cloudRound(ctx context.Context) (drain bool, err error) {
 	for i := range jobs {
 		job := &jobs[i]
 		stage, cancel := context.WithTimeout(ctx, 5*time.Second)
-		ready, err := m.stageCloudJob(stage, job, cli)
+		ready, err := m.stageCloudJob(stage, job, cli, daemon)
 		cancel()
 		if err != nil {
 			return false, err

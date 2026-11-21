@@ -556,36 +556,31 @@ the response still includes the `job_id`. Use that handle with `agy_status` to
 learn the `conversation_id` once available. `agy_run_sync` gets the conversation
 ID from the status it already polls, within its own inline wait.
 
-**Fresh runs are not serialized.** Any number of them can run in one directory at the same
-time, bounded only by the global concurrency cap. Earlier versions refused a second fresh run
-in a directory that already had one, because the conversation id had to be inferred by diffing
-agy's shared conversation cache and that inference was only sound while nothing else could
-touch the same entry. Reading the id from agy's own stream removes the ambiguity and the
-restriction with it.
+**Workspace locking and concurrency limits (`workspace_lock`).** Under `workspace_lock: "auto"` (the default), runs targeting a Git repository worktree automatically take an exclusive per-worktree lock across sibling processes sharing `AGY_MCP_STATE_DIR`, preventing two agents from editing the same Git worktree simultaneously (conflicts are refused with `workspace_busy`). Fresh runs in non-Git directories take no workspace lock by default and run concurrently. Pass `workspace_lock: "shared"` for concurrent read-only runs in the same Git worktree (which still blocks `exclusive`/`auto` writers), or `workspace_lock: "exclusive"` to serialize runs even outside Git.
 
-What is still serialized is a **conversation**: two runs continuing the same `conversation_id`
+What is always serialized is a **conversation**: two runs continuing the same `conversation_id`
 cannot overlap, because concurrent agy sessions on one conversation trigger a known session-lock
 hang in agy itself. The second is refused with a conflict error rather than queued. That gate is
 rebuilt at startup from jobs whose supervisor outlived a server restart, so it holds across
 restarts.
 
-Conversation serialization also holds across separate `agy-mcp` processes, which matters in
-stdio mode, where each MCP client session spawns its own process sharing one
-`AGY_MCP_STATE_DIR`. A per-conversation advisory lock (`flock` on a file under
-`<state-dir>/locks/`) stops two sibling sessions from continuing the same conversation at once.
-The global concurrency cap, by contrast, is enforced per process: with N client sessions each
-capped at the configured limit, up to N times that many runs can be in flight. Lock files are
-left in place by design (unlinking a `flock` file races), so `locks/` keeps one empty file per
-conversation ever locked.
+Admission serialization, workspace locking, and the global concurrency cap (`MaxConcurrency`,
+default 4) all operate across separate `agy-mcp` processes sharing one `AGY_MCP_STATE_DIR`
+via advisory file locks (`flock` under `<state-dir>/locks/`) and live-job scanning, which ensures
+multiple transports (HTTP, tunnel stdio, local Codex) share one global cap (`concurrency_scope: "shared_store"`).
+A per-conversation advisory lock (`flock` on a file under `<state-dir>/locks/`) also stops two
+sibling sessions from continuing the same conversation at once. Lock files are left in place by
+design (unlinking a `flock` file races), so `locks/` keeps one empty file per locked key.
 
-Two caveats, both now scoped to continuations only. `AGY_MCP_STATE_DIR` must live on a local
-filesystem that supports `flock` (not NFS, where `flock` may be a no-op or fail); a continuation
-is refused rather than started if the lock cannot be taken, so cross-process exclusion can never
-silently lapse. And across a server restart there is a brief window, while the manager process is
-down, before it re-takes the locks for jobs whose supervisor outlived it; a sibling process that
-continues the same conversation during that window is not blocked. The in-process gate is always
-restored at startup, so this gap is limited to the restart window itself. Fresh runs take no lock
-at all and are unaffected by either caveat.
+Two caveats apply to cross-process exclusion. `AGY_MCP_STATE_DIR` must live on a local
+filesystem that supports `flock` (not NFS, where `flock` may be a no-op or fail); runs are
+refused rather than started if the lock cannot be taken, so cross-process exclusion can never
+silently lapse. And across a server restart there is a brief window, while a manager process is
+down, before it re-takes the per-conversation `flock` for jobs whose supervisor outlived it; the
+live-job scan during `StartJob` still detects those surviving supervisors in the shared job store.
+When cloud sync retries an `unavailable` conversation revision, it accepts lagging summary rows
+when trajectory steps exist, caps retries at 10 attempts before settling to `failed`, and does not
+hold the profile drain lock on retrying jobs while other work is active.
 
 ### Quota
 

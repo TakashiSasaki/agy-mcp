@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/tphakala/agy-mcp/v2/internal/manager"
 )
 
 // Keep review limitations on each start tool: clients may abbreviate server
@@ -22,7 +23,7 @@ Arguments: prompt is a required, self-contained task. project is a required regi
 
 Start refusal codes: start_error_code preserves the native refusal reason when a connector rewrites error_code as a generic transport category; inspect job_started and next_action before retrying.
 
-Continuation and retries: conversation_id resumes a specific thread while cwd still selects the execution directory; retain the original cwd unless intentionally changing it. continue_latest defaults false; true resolves the latest thread for canonical cwd, or starts fresh if none is cached. An unreadable or malformed cache refuses new work with conversation_cache_unavailable rather than starting fresh; an existing job with a stored request key is still replayed without that lookup; legacy argument-only records require the cache for comparison. They are mutually exclusive. Concurrent continuations of the same conversation are refused even across different cwd values; fresh runs can share cwd. idempotency_key is optional, scoped to the shared retained job store across restarts and both run tools, not per cwd or caller. The same key and normalized execution inputs return the existing job; changed inputs are rejected. An exact retry using a recorded cwd alias can replay when that alias is missing. An alias that resolves to a different directory conflicts. wait, include_result, priority and task_label do not affect matching. Keys expire only when their job is removed; GC retains jobs for a full TTL after completion (default 24h), or durable first observed death without a terminal receipt, and keeps live jobs; replay keeps the original label and does not repeat work.`
+Continuation and retries: conversation_id resumes a specific thread while cwd still selects the execution directory; retain the original cwd unless intentionally changing it. continue_latest defaults false; true resolves the latest thread for canonical cwd, or starts fresh if none is cached. An unreadable or malformed cache refuses new work with conversation_cache_unavailable rather than starting fresh; an existing job with a stored request key is still replayed without that lookup; legacy argument-only records require the cache for comparison. They are mutually exclusive. Concurrent continuations of the same conversation are refused even across different cwd values. workspace_lock defaults to auto (exclusive per Git worktree, unlocked outside Git); pass shared for concurrent read-only runs in one Git worktree or exclusive to serialize a non-Git cwd (conflicts refuse with workspace_busy and job_started false); the global concurrency cap is shared across sibling servers using the same state dir. idempotency_key is optional, scoped to the shared retained job store across restarts and both run tools, not per cwd or caller. The same key and normalized execution inputs return the existing job; changed inputs are rejected. An exact retry using a recorded cwd alias can replay when that alias is missing. An alias that resolves to a different directory conflicts. wait, include_result, priority, workspace_lock and task_label do not affect matching. Keys expire only when their job is removed; GC retains jobs for a full TTL after completion (default 24h), or durable first observed death without a terminal receipt, and keeps live jobs; replay keeps the original label and does not repeat work.`
 
 const inlineWaitGuide = `
 
@@ -38,6 +39,8 @@ func runInputSchema[In any]() *jsonschema.Schema {
 	schema.Properties["mode"].Enum = []any{"", agyModeAcceptEdits, agyModeAuto}
 	schema.Properties["priority"].Enum = []any{"", "normal", "optional"}
 	schema.Properties["priority"].Default = json.RawMessage(`"normal"`)
+	schema.Properties["workspace_lock"].Enum = []any{"", manager.WorkspaceLockAuto, manager.WorkspaceLockExclusive, manager.WorkspaceLockShared}
+	schema.Properties["workspace_lock"].Default = json.RawMessage(`"auto"`)
 	schema.Properties["sandbox"].Default = json.RawMessage(`false`)
 	schema.Properties["continue_latest"].Default = json.RawMessage(`false`)
 	schema.Properties["project_rules"].Default = json.RawMessage(`true`)
@@ -46,6 +49,7 @@ func runInputSchema[In any]() *jsonschema.Schema {
 		"title":               "README setup review",
 		"prompt":              "Review README.md setup instructions. Read the file and report inspected revision, file/line evidence, assumptions and checks not run; distinguish confirmed defects from proposals. Do not edit files or run mutating commands. Write findings directly without delegating to another agent.",
 		"cwd":                 "/srv/project",
+		"workspace_lock":      manager.WorkspaceLockAuto,
 		"expected_git_branch": "main",
 		"expected_git_head":   "0123456789abcdef0123456789abcdef01234567",
 		"model":               "gemini-4-hydrogen-medium",

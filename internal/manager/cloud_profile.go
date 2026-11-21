@@ -127,7 +127,11 @@ func (m *Manager) verifyCloudWorker(agy string) error {
 	}
 	workerExe, err := os.Stat(fmt.Sprintf("/proc/%d/exe", w.PID))
 	if err != nil || !os.SameFile(exe, workerExe) {
-		return fmt.Errorf("sync worker and MCP server must run the same installed binary")
+		state, _ := executableState()
+		if state == "replaced" || state == "missing" {
+			return fmt.Errorf("sync worker and MCP server must run the same installed binary (this MCP server is running a %s executable; restart this transport or reconnect)", state)
+		}
+		return fmt.Errorf("sync worker and MCP server must run the same installed binary (sync worker PID %d differs from this server; restart agy-mcp-sync.service and all MCP transports together)", w.PID)
 	}
 	// A stale identity file cannot substitute for the worker's lifetime lock.
 	lease, err := m.tryCloudLock(cloudWorkerName)

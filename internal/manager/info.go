@@ -19,9 +19,9 @@ type RuntimeInfo struct {
 	DefaultModel     string `json:"default_model,omitempty" jsonschema:"configured model ID; absence means agy's own default is used"`
 	DefaultTimeout   string `json:"default_timeout" jsonschema:"configured job duration limit, distinct from the inline wait limit"`
 	JobTTL           string `json:"job_ttl" jsonschema:"minimum retention after completion or durable first observed death without a terminal receipt; live jobs are retained and zero disables automatic expiry"`
-	MaxConcurrency   int    `json:"max_concurrency" jsonschema:"maximum admitted jobs in this server process"`
-	RunningJobs      int    `json:"running_jobs" jsonschema:"jobs currently accounted for by this server process; not a host-wide count"`
-	ConcurrencyScope string `json:"concurrency_scope" jsonschema:"process; sibling servers have separate global admission counters"`
+	MaxConcurrency   int    `json:"max_concurrency" jsonschema:"maximum admitted live jobs enforced across processes sharing the state directory"`
+	RunningJobs      int    `json:"running_jobs" jsonschema:"live jobs currently running across processes sharing the state directory"`
+	ConcurrencyScope string `json:"concurrency_scope" jsonschema:"shared_store; global cap and workspace locks are enforced across sibling servers sharing AGY_MCP_STATE_DIR"`
 	AgyVersion       string `json:"agy_version,omitempty" jsonschema:"version verified by the CLI version probe; absent when unavailable or unsupported"`
 	AgyStatus        string `json:"agy_status" jsonschema:"ok or unavailable according to the binary and minimum-version check"`
 	AuthStatus       string `json:"auth_status" jsonschema:"not_checked, ok or unavailable; ok verifies model listing, not permission to execute every model"`
@@ -46,11 +46,14 @@ func (m *Manager) RuntimeInfo(ctx context.Context, checkAuth bool) (RuntimeInfo,
 	m.gate.mu.Lock()
 	maximum, running := m.gate.max, m.gate.inFlight
 	m.gate.mu.Unlock()
+	if sharedRunning, err := m.countLiveJobs(); err == nil && sharedRunning > running {
+		running = sharedRunning
+	}
 	out := RuntimeInfo{
 		OS: runtime.GOOS, Architecture: runtime.GOARCH,
 		DefaultCwd: cwd, DefaultModel: modelID(m.cfg.DefaultModel), DefaultTimeout: m.cfg.DefaultTimeout.String(),
 		JobTTL: m.cfg.JobTTL.String(), MaxConcurrency: maximum, RunningJobs: running,
-		ConcurrencyScope: "process", AgyStatus: "unavailable", AuthStatus: "not_checked",
+		ConcurrencyScope: "shared_store", AgyStatus: "unavailable", AuthStatus: "not_checked",
 		BuildBranch:       "codex/local-enhancements",
 		CanonicalWorktree: "/data/agy-mcp/codex/local-enhancements",
 	}

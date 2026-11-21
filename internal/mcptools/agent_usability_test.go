@@ -248,7 +248,7 @@ func TestAgentInfoMatchesVisibleCatalog(t *testing.T) {
 		t.Fatalf("info does not identify the actual catalog: %+v", out)
 	}
 	runtime, ok := out["runtime"].(map[string]any)
-	if !ok || runtime["auth_status"] != "not_checked" || runtime["read_only_enforced"] != false || runtime["concurrency_scope"] != "process" || runtime["default_timeout"] != "1m0s" {
+	if !ok || runtime["auth_status"] != "not_checked" || runtime["read_only_enforced"] != false || runtime["concurrency_scope"] != "shared_store" || runtime["default_timeout"] != "1m0s" {
 		t.Fatalf("runtime defaults/capabilities: %+v", runtime)
 	}
 }

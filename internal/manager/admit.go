@@ -1,6 +1,49 @@
 package manager
 
-import "log"
+import (
+	"fmt"
+	"log"
+	"time"
+)
+
+const (
+	admissionLockKey     = "sys:admission"
+	admissionLockTimeout = 5 * time.Second
+	admissionLockPoll    = 10 * time.Millisecond
+)
+
+// acquireAdmissionLock serializes job admission decisions (live-job scan,
+// shared-store concurrency cap, workspace lock check, and durable meta+PID
+// creation) across sibling agy-mcp processes sharing one state directory.
+func (m *Manager) acquireAdmissionLock() (func(), error) {
+	m.admitMu.Lock()
+	if m.xlock == nil {
+		return func() { m.admitMu.Unlock() }, nil
+	}
+	deadline := time.Now().Add(admissionLockTimeout)
+	for {
+		locked, err := m.xlock.tryLock(admissionLockKey)
+		if err != nil {
+			m.admitMu.Unlock()
+			return nil, fmt.Errorf("acquire shared admission lock: %w", err)
+		}
+		if locked {
+			return func() {
+				// Release the cross-process flock before the in-process mutex,
+				// matching releaseKey's ordering so a local waiter never observes
+				// the mutex free while this process still owns the flock fd.
+				m.xlock.unlock(admissionLockKey)
+				m.admitMu.Unlock()
+			}, nil
+		}
+		if !time.Now().Before(deadline) {
+			m.admitMu.Unlock()
+			return nil, refusedStart("capacity_exceeded", "retry_same_request", true,
+				fmt.Errorf("another agy job admission is in progress; retry shortly"))
+		}
+		time.Sleep(admissionLockPoll)
+	}
+}
 
 // admit reserves both the in-process gate slot and the cross-process advisory lock
 // for key, so the run is serialized against same-key runs in this process (via the

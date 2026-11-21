@@ -1,17 +1,28 @@
 package manager
 
 import (
+	"io"
 	"log"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+)
+
+// Workspace lock modes accepted by StartRequest.WorkspaceLock.
+const (
+	WorkspaceLockAuto      = "auto"
+	WorkspaceLockExclusive = "exclusive"
+	WorkspaceLockShared    = "shared"
 )
 
 // gate enforces a global concurrency cap and per-conversation serialization so
 // concurrent agy sessions on one conversation cannot trigger the known
 // session-lock hang. It is in-process only; crossLock (keylock.go) extends the same per-key
 // serialization across sibling agy-mcp processes that share one state dir. The
-// Manager pairs them in admit/releaseKey/forceAdmit (admit.go). The global cap
-// stays per-process: in stdio mode each client session runs its own process and
-// enforces the cap independently.
+// Manager pairs them in admit/releaseKey/forceAdmit (admit.go). StartJob also
+// enforces the global concurrency cap and workspace lock policy across sibling
+// processes sharing AGY_MCP_STATE_DIR via acquireAdmissionLock and scanLiveJobs.
 type gate struct {
 	mu       sync.Mutex
 	max      int
@@ -112,14 +123,88 @@ func (g *gate) release(key string) {
 // is a constraint of agy itself and is unrelated to how agy-mcp learns a run's
 // conversation id.
 //
-// A fresh run (no conversation id) serializes on nothing and returns "". It used
-// to key on the cwd, but only so the old snapshot-diff capture could read agy's
-// shared conversation cache unambiguously; agy now reports the id in its own
-// init event, per process, so there is nothing left to serialize. Fresh runs in
-// one directory therefore proceed concurrently, bounded only by the global cap.
+// A fresh run (no conversation id) returns "" here and uses workspace lock
+// policy (resolveWorkspaceLock) rather than the conversation key lock.
 func keyFor(req StartRequest) string {
 	if req.ConversationID != "" {
 		return "conv:" + req.ConversationID
 	}
 	return ""
+}
+
+// findGitWorktreeRoot walks upward from canonical dir to locate the nearest Git
+// worktree root (a .git directory or gitfile carrying a "gitdir:" line).
+func findGitWorktreeRoot(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	cur := filepath.Clean(dir)
+	for {
+		dotGit := filepath.Join(cur, ".git")
+		info, err := os.Lstat(dotGit)
+		if err == nil {
+			if info.IsDir() {
+				return cur
+			}
+			if info.Mode().IsRegular() {
+				f, oerr := os.Open(dotGit)
+				if oerr == nil {
+					var buf [4096]byte
+					n, _ := io.ReadFull(f, buf[:])
+					_ = f.Close()
+					if strings.HasPrefix(strings.TrimSpace(string(buf[:n])), "gitdir:") {
+						return cur
+					}
+				}
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		cur = parent
+	}
+}
+
+// resolveWorkspaceLock derives the effective workspace lock target key and mode
+// from canonical cwd and requested WorkspaceLock mode.
+func resolveWorkspaceLock(cwd, mode string) (lockKey, resolvedMode string) {
+	if cwd == "" {
+		return "", ""
+	}
+	root := findGitWorktreeRoot(cwd)
+	target := "cwd:" + cwd
+	if root != "" {
+		target = "wt:" + root
+	}
+	switch mode {
+	case WorkspaceLockExclusive:
+		return target, WorkspaceLockExclusive
+	case WorkspaceLockShared:
+		return target, WorkspaceLockShared
+	default:
+		// "", WorkspaceLockAuto: exclusive on Git worktrees, unlocked outside Git.
+		if root != "" {
+			return target, WorkspaceLockExclusive
+		}
+		return "", ""
+	}
+}
+
+// workspaceLocksConflict reports whether a running job's workspace lock policy
+// conflicts with an incoming request's workspace lock policy.
+func workspaceLocksConflict(activeCwd, activeKey, activeMode, reqCwd, reqKey, reqMode string) bool {
+	if activeKey == "" && activeMode == "" {
+		activeKey, activeMode = resolveWorkspaceLock(activeCwd, "")
+	}
+	if activeKey != "" && reqKey != "" && activeKey == reqKey {
+		return reqMode == WorkspaceLockExclusive || activeMode == WorkspaceLockExclusive
+	}
+	if reqMode == WorkspaceLockExclusive && activeKey == "" && activeCwd != "" && reqCwd != "" && activeCwd == reqCwd {
+		return true
+	}
+	if activeMode == WorkspaceLockExclusive && reqKey == "" && activeCwd != "" && reqCwd != "" && activeCwd == reqCwd {
+		return true
+	}
+	return false
 }
