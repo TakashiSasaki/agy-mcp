@@ -31,10 +31,12 @@ type ProjectInfo struct {
 	RepositoryURL     string            `json:"repository_url,omitempty" jsonschema:"git remote fetch URL if configured"`
 	DefaultBranch     string            `json:"default_branch,omitempty" jsonschema:"default or main branch name"`
 	Worktrees         []ProjectWorktree `json:"worktrees" jsonschema:"list of active linked worktrees and working branches"`
-	IsCloudSynced     bool              `json:"is_cloud_synced" jsonschema:"true if this project is registered and synchronized with Antigravity cloud / AgiHub"`
-	SyncScope         string            `json:"sync_scope" jsonschema:"synchronization scope: 'cloud' (registered cloud project), 'local_only' (isWorkspaceOnly set to true), 'cli_default' (default CLI scope), or 'unregistered' (directory under /data not registered in Antigravity)"`
-	ConversationCount int               `json:"conversation_count" jsonschema:"total number of conversation sessions recorded for this project in conversation_summaries.db"`
-	LastActiveTime    string            `json:"last_active_time,omitempty" jsonschema:"RFC3339 timestamp of the most recent conversation turn or update in this project"`
+	IsCloudSynced      bool              `json:"is_cloud_synced" jsonschema:"true if this project is registered and synchronized with Antigravity cloud / AgiHub"`
+	SyncScope          string            `json:"sync_scope" jsonschema:"synchronization scope: 'cloud' (registered cloud project), 'local_only' (isWorkspaceOnly set to true), 'cli_default' (default CLI scope), or 'unregistered' (directory under /data not registered in Antigravity)"`
+	ConversationCount  int               `json:"conversation_count" jsonschema:"total number of conversation sessions recorded for this project in conversation_summaries.db"`
+	LastActiveTime     string            `json:"last_active_time,omitempty" jsonschema:"RFC3339 timestamp of the most recent conversation turn or update in this project"`
+	Preferred          bool              `json:"preferred,omitempty" jsonschema:"true when multiple project IDs share this root and this entry is the primary active registration (highest conversation_count, newest last_active_time, cloud-synced first)"`
+	DuplicateRootCount int               `json:"duplicate_root_count,omitempty" jsonschema:"number of distinct project IDs sharing this root when greater than 1; absent when the root has a single registration"`
 }
 
 // MatchesQuery applies the same substring filter to each resource of a project.
@@ -124,31 +126,112 @@ func (m *Manager) listProjects(query string, gitDetail projectGitDetail, syncFil
 		out = append(out, *proj)
 	}
 
-	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		lowerA, lowerB := strings.ToLower(a.Name), strings.ToLower(b.Name)
-		if lowerA != lowerB {
-			return lowerA < lowerB
-		}
-		if a.ConversationCount != b.ConversationCount {
-			return a.ConversationCount > b.ConversationCount
-		}
-		if a.LastActiveTime != b.LastActiveTime {
-			return a.LastActiveTime > b.LastActiveTime
-		}
-		if a.Root != b.Root {
-			return a.Root < b.Root
-		}
-		if a.ID != b.ID {
-			return a.ID < b.ID
-		}
-		return a.Name < b.Name
-	})
+	annotateAndSortProjects(out)
 
 	if out == nil {
 		out = []ProjectInfo{}
 	}
 	return out, nil
+}
+
+// compareProjectActivity orders two project registrations sharing a root (or
+// competing for prominence) with active, higher-conversation-count,
+// newer-last-active, cloud-synced entries first, falling back to deterministic
+// name and ID order.
+func compareProjectActivity(a, b ProjectInfo) int {
+	if a.ConversationCount != b.ConversationCount {
+		if a.ConversationCount > b.ConversationCount {
+			return -1
+		}
+		return 1
+	}
+	if cmp := compareProjectLastActiveDesc(a.LastActiveTime, b.LastActiveTime); cmp != 0 {
+		return cmp
+	}
+	if a.IsCloudSynced != b.IsCloudSynced {
+		if a.IsCloudSynced {
+			return -1
+		}
+		return 1
+	}
+	if cmp := strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)); cmp != 0 {
+		return cmp
+	}
+	if cmp := strings.Compare(a.ID, b.ID); cmp != 0 {
+		return cmp
+	}
+	return strings.Compare(a.Name, b.Name)
+}
+
+func compareProjectLastActiveDesc(a, b string) int {
+	if a == b {
+		return 0
+	}
+	if a == "" {
+		return 1
+	}
+	if b == "" {
+		return -1
+	}
+	ta, errA := time.Parse(time.RFC3339Nano, a)
+	tb, errB := time.Parse(time.RFC3339Nano, b)
+	if errA == nil && errB == nil {
+		if cmp := tb.Compare(ta); cmp != 0 {
+			return cmp
+		}
+	}
+	if a > b {
+		return -1
+	}
+	return 1
+}
+
+// annotateAndSortProjects marks duplicate-root groups with DuplicateRootCount
+// and Preferred on the primary active registration, then sorts projects
+// deterministically so entries sharing a root appear together with the active
+// registration first.
+func annotateAndSortProjects(out []ProjectInfo) {
+	if len(out) == 0 {
+		return
+	}
+	rootIDs := make(map[string]map[string]struct{}, len(out))
+	bestByRoot := make(map[string]ProjectInfo, len(out))
+	for i := range out {
+		p := out[i]
+		if rootIDs[p.Root] == nil {
+			rootIDs[p.Root] = make(map[string]struct{})
+		}
+		rootIDs[p.Root][p.ID] = struct{}{}
+		if cur, ok := bestByRoot[p.Root]; !ok || compareProjectActivity(p, cur) < 0 {
+			bestByRoot[p.Root] = p
+		}
+	}
+	for i := range out {
+		p := &out[i]
+		count := len(rootIDs[p.Root])
+		if count > 1 {
+			p.DuplicateRootCount = count
+			p.Preferred = p.ID == bestByRoot[p.Root].ID
+		} else {
+			p.DuplicateRootCount = 0
+			p.Preferred = false
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		bestA, bestB := bestByRoot[a.Root], bestByRoot[b.Root]
+		lowerA, lowerB := strings.ToLower(bestA.Name), strings.ToLower(bestB.Name)
+		if lowerA != lowerB {
+			return lowerA < lowerB
+		}
+		if a.Root != b.Root {
+			if cmp := compareProjectActivity(bestA, bestB); cmp != 0 {
+				return cmp < 0
+			}
+			return a.Root < b.Root
+		}
+		return compareProjectActivity(a, b) < 0
+	})
 }
 
 type projectKey struct{ id, name, root string }

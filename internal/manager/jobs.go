@@ -27,6 +27,9 @@ type JobSummary struct {
 	ConversationID    string `json:"conversation_id,omitempty" jsonschema:"conversation that can be continued when appropriate"`
 	State             string `json:"state" jsonschema:"running, done, failed or cancelled"`
 	FailureReason     string `json:"failure_reason,omitempty" jsonschema:"the existing job failure category, when failed"`
+	Retryable         *bool  `json:"retryable,omitempty" jsonschema:"whether agy reported a failure can be retried; absent when running, non-failed, or when agy made no statement"`
+	EndGitHead        string `json:"end_git_head,omitempty" jsonschema:"full Git commit object ID of execution_cwd observed when a terminal job finished; absent while running or outside Git"`
+	EndGitBranch      string `json:"end_git_branch,omitempty" jsonschema:"git branch of execution_cwd observed when a terminal job finished; absent while running or outside Git"`
 	StartedAt         string `json:"started_at,omitempty" jsonschema:"UTC RFC 3339 start timestamp; absent if unknown"`
 	ProgressUpdatedAt string `json:"progress_updated_at,omitempty" jsonschema:"UTC RFC 3339 timestamp of the last observed progress update"`
 	StepIndex         int    `json:"step_index,omitempty" jsonschema:"last observed CLI step index while running; absent on terminal jobs or before the first step"`
@@ -143,13 +146,16 @@ func (m *Manager) ListJobs(q JobQuery) (JobPage, error) {
 		summary := JobSummary{
 			JobID: meta.ID, TaskLabel: meta.TaskLabel, Cwd: meta.Cwd,
 			RequestedModel: meta.Model, ConversationID: st.ConversationID,
-			State: st.State, FailureReason: st.FailureReason,
+			State: st.State, FailureReason: st.FailureReason, Retryable: st.Retryable,
 			StartedAt: jobTime(meta.StartedAt), ProgressUpdatedAt: jobTime(st.ProgressUpdatedAt),
 		}
 		if st.State == StateRunning {
 			summary.StepIndex = st.StepIndex
 			summary.ToolName = st.ToolName
 			summary.Elapsed = st.Elapsed.Round(time.Second).String()
+		} else {
+			summary.EndGitHead = st.EndGitHead
+			summary.EndGitBranch = st.EndGitBranch
 		}
 		out.Jobs = append(out.Jobs, summary)
 	}
