@@ -108,14 +108,24 @@ with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PI
         "clientInfo": {"name": "agy-mcp-setup-check", "version": "1"},
     })
     send({"method": "notifications/initialized"})
-    tools = request(2, "tools/list", {})
-    assert any(tool["name"] == "agy_info" for tool in tools["tools"])
+    names = []
+    params = {}
+    while True:
+        page = request(2, "tools/list", params)
+        names.extend(tool["name"] for tool in page["tools"])
+        cursor = page.get("nextCursor")
+        if not cursor:
+            break
+        params = {"cursor": cursor}
+    assert "agy_info" in names and "agy_wait_any" in names
     response = request(3, "tools/call", {"name": "agy_info", "arguments": {"check_auth": True}})
     assert not response.get("isError"), response
     info = response["structuredContent"]
     assert info["runtime"]["auth_status"] == "ok", info["runtime"]
     assert info["server_version"] == initialized["serverInfo"]["version"]
-    print(info["server_version"], info["catalog_sha256"])
+    assert info["tool_count"] == len(names) == len(set(names))
+    assert set(info["tool_names"]) == set(names)
+    print(info["server_version"], len(names), info["catalog_sha256"])
 PY
 ```
 
@@ -281,11 +291,12 @@ Configure a Streamable HTTP MCP client on the host with `http://127.0.0.1:8765/m
 
 ## Run a small job
 
-From ChatGPT or the standalone HTTP client, create an empty test directory on the host, for example `mkdir -p "$HOME/agy-mcp-smoke"`. Use its absolute path as `cwd`. Call `agy_run` with the following inputs, replacing the path and choosing a fresh idempotency key for this run. This step spends AGY model quota.
+From ChatGPT or the standalone HTTP client, create an empty test directory on the host, for example `mkdir -p "$HOME/agy-mcp-smoke"`. Use its absolute path as `cwd`. Choose a registered cloud project with `agy_list_projects(sync_filter: "cloud_only")`. Call `agy_run` with the following inputs, replacing the project ID and path and choosing a fresh idempotency key for this run. This step spends AGY model quota.
 
 ```json
 {
   "prompt": "Reply with AGY MCP smoke check. Do not edit files.",
+  "project": "your-registered-cloud-project-id",
   "cwd": "/home/your-user/agy-mcp-smoke",
   "timeout": "2m",
   "task_label": "setup-smoke",
@@ -295,13 +306,17 @@ From ChatGPT or the standalone HTTP client, create an empty test directory on th
 
 Save the exact arguments and returned `job_id`. Use `agy_wait` with `wait: "30s"` and `include_result: false`, then `agy_get_result` with `max_bytes: 4096`. Check for `state: "done"`, `partial: false` and the expected answer. Follow `next_cursor` until `complete: true` if the result spans pages. If a wait returns `running`, wait on the same ID. To continue a finished conversation, pass its `conversation_id`, the intended `cwd`, and a new key to `agy_run`. [Result paging and state semantics](../README.md#result-pages)
 
+### Verify multi-job waiting
+
+Run the smoke job twice with distinct idempotency keys and retain both job IDs. Once at least one has finished, call `agy_wait_any` with the two IDs, `wait: "1s"`, and `include_result: false`. Check that `job_id` belongs to the input set and appears in `ready_job_ids`. You can also use two retained completed jobs to exercise the tool without spending model quota. Use `wait_for_cloud: true` when readiness requires the cloud sync phase to settle.
+
 ## Update and roll back
 
 Before the update, save the running `server_version` and a finished job ID for comparison. Check out the intended commit, record `git rev-parse HEAD`, and run the [repository checks](../AGENTS.md#build-test-lint).
 
 Pause new tool calls and wait for active requests to finish. For the tunnel, inspect the dispatcher with the health command below. In either mode, inspect live jobs with `agy_info` or `agy_list_jobs`. Drain the standalone service's jobs before restarting it. For a tunnel service using the lifecycle drop-in, record the PID and start time of any job supervisor that must continue through the restart. A host reboot ends those processes.
 
-If the tunnel client is running in a terminal, stop it before replacing the executable.
+Stop the MCP transports before replacing the executable. For systemd-managed transports, stop the corresponding user units. Stop the foreground client or disconnect local stdio clients when those transports share the profile.
 
 ```bash
 (
@@ -316,9 +331,13 @@ If the tunnel client is running in a terminal, stop it before replacing the exec
 )
 ```
 
-Restart `agy-mcp-sync.service` together with all active MCP transports (`tunnel-client@agy.service`, `agy-mcp-http.service` / `agy-mcp.service`, and any foreground or local stdio MCP clients) so every process sharing the AGY profile observes the exact same `/proc/<pid>/exe` inode (`verifyCloudWorker` rejects mismatched binaries with `cloud_sync_unavailable`). Verify the new PIDs with `systemctl --user show` and confirm zero running `agy-mcp` processes reference a `(deleted)` executable (for example via `readlink /proc/<pid>/exe`). For a foreground tunnel, run its foreground command again. For either tunnel launch method, check for one tunnel owner with `pgrep -a -x tunnel-client` and wait for a successful poll. Through the client for your deployment, call `agy_info` and retrieve the saved job with `agy_get_result`. Keep the state directory and service configuration in place to preserve existing job IDs and keys.
+Restart `agy-mcp-sync.service` and wait for its ready message in the journal before reopening intake. Start the MCP transports again (`tunnel-client@agy.service`, `agy-mcp-http.service` / `agy-mcp.service`, and any foreground or local stdio MCP clients) so every process sharing the AGY profile uses the same installed executable. An MCP process on a different executable inode returns `cloud_sync_unavailable` on job admission. Verify the new PIDs with `systemctl --user show` and confirm zero running `agy-mcp` processes reference a `(deleted)` executable (for example via `readlink /proc/<pid>/exe`). For a foreground tunnel, run its foreground command again. For either tunnel launch method, check for one tunnel owner with `pgrep -a -x tunnel-client` and wait for a successful poll. Through the client for your deployment, call `agy_info` and retrieve the saved job with `agy_get_result`. Keep the state directory and service configuration in place to preserve existing job IDs and keys.
 
-To roll back, pause new calls and wait for dispatches to finish, move `"$agy_mcp_bin.previous"` into `"$agy_mcp_bin"` with `mv`, and restart the same service or foreground tunnel. Repeat the version and result checks. After changing tool schemas, open the existing ChatGPT app, select **Refresh**, and test a changed tool in a new conversation. [Metadata refresh procedure](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata)
+To roll back, pause new calls, wait for dispatches and jobs to finish, stop the MCP transports, move `"$agy_mcp_bin.previous"` into `"$agy_mcp_bin"` with `mv`, and start the sync worker and transports in the same order. Repeat the version and result checks. After changing tool schemas, open the existing ChatGPT app, select **Refresh**, and test a changed tool in a new conversation. [Metadata refresh procedure](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata)
+
+### Compare lookup latency across builds
+
+Build both revisions and start a fresh MCP connection to each under the same account with the same project registry and conversation database. Call `agy_list_projects` with the same selective `query` and `agy_list_conversations` with the same small `limit`. Compare the structured results while the inputs are stable, and measure the time for each tool call. In service journals, use `elapsed_ms` on completed `mcp_request` records to measure handler time separately from client and tunnel time. Project searches can match a Git remote URL, so include a URL query when checking result equivalence. A broad project listing still inspects the worktrees it returns.
 
 ## Troubleshoot and recover
 
