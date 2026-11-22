@@ -38,6 +38,7 @@ var wantAnnotations = map[string]mcp.ToolAnnotations{
 	toolAgyCancel:            {DestructiveHint: new(true), IdempotentHint: true, OpenWorldHint: new(false)},
 	toolAgyStatus:            {ReadOnlyHint: true, OpenWorldHint: new(false)},
 	toolAgyWait:              {ReadOnlyHint: true, OpenWorldHint: new(false)},
+	toolAgyWaitAny:           {ReadOnlyHint: true, OpenWorldHint: new(false)},
 	toolListSessions:         {ReadOnlyHint: true, OpenWorldHint: new(false)},
 	toolListModels:           {ReadOnlyHint: true, OpenWorldHint: new(true)},
 	toolListAgents:           {ReadOnlyHint: true, OpenWorldHint: new(true)},
@@ -130,6 +131,7 @@ var wantSiblings = map[string][]string{
 	toolAgyRun:          {toolAgyRunSync, toolAgyWait, toolAgyStatus},
 	toolAgyRunSync:      {toolAgyRun, toolAgyWait, toolAgyStatus},
 	toolAgyWait:         {toolAgyRun, toolAgyStatus},
+	toolAgyWaitAny:      {toolAgyWait, toolAgyStatus, toolAgyRun},
 	// agy_status routes to agy_wait (the blocking alternative) and no further:
 	// requiring it to name agy_cancel too bought nothing an agent needs at a
 	// status check, and the first attempt to satisfy that invented a claim about

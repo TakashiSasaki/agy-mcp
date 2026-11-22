@@ -214,11 +214,12 @@ type Status struct {
 	// ExecutionCwd is the directory the job executed under.
 	ExecutionCwd string
 	// GitBranch and GitHead report git repository context of ExecutionCwd if inside a git repo.
-	GitBranch    string
-	GitHead      string
-	GitDirty     *bool
-	EndGitBranch string
-	EndGitHead   string
+	GitBranch        string
+	GitHead          string
+	GitDirty         *bool
+	EndGitBranch     string
+	EndGitHead       string
+	GitChangeSummary *jobstore.GitChangeSummary
 	// StepType names the stream step the job is on, for progress reporting. It
 	// is a hint: empty until the first step arrives, and stale by up to one poll.
 	// It is read from progress.json before the exit-code sentinel is consulted,
@@ -445,10 +446,15 @@ func retainedStatus(dir string, st Status) (Status, error) {
 	if _, err := os.Lstat(jobstore.MetaPath(dir)); err != nil {
 		return Status{}, fmt.Errorf("job %s no longer available: %w", st.JobID, err)
 	}
-	if st.State != StateRunning && st.EndGitHead == "" {
+	if st.State != StateRunning && (st.EndGitHead == "" || st.GitChangeSummary == nil) {
 		if proc, err := jobstore.ReadProcessDir(dir); err == nil && proc != nil {
-			st.EndGitHead = proc.EndGitHead
-			st.EndGitBranch = proc.EndGitBranch
+			if st.EndGitHead == "" {
+				st.EndGitHead = proc.EndGitHead
+				st.EndGitBranch = proc.EndGitBranch
+			}
+			if st.GitChangeSummary == nil {
+				st.GitChangeSummary = proc.GitChangeSummary
+			}
 		}
 	}
 	return st, nil

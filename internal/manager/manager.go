@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -84,9 +85,10 @@ type Manager struct {
 	// quota is the in-memory quota snapshot (see quota.go). readUsage is the
 	// probe and now the clock behind it, both indirections defaulted in New so a
 	// test can drive the cache without a real agy or real time.
-	quota     quotaCache
-	readUsage func(context.Context) ([]byte, error)
-	now       func() time.Time
+	quota       quotaCache
+	readUsage   func(context.Context) ([]byte, error)
+	now         func() time.Time
+	waitAnyTurn atomic.Uint64
 }
 
 // New constructs a Manager.

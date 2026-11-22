@@ -35,18 +35,38 @@ const ProcessOutcomeSource = "supervisor"
 
 const maxProcessReceiptBytes = 4096
 
+// GitChangeSummary summarizes Git-tracked repository changes observed between
+// job start and job completion. It never attributes pre-existing dirty
+// worktree edits to the job.
+type GitChangeSummary struct {
+	StartHead               string `json:"start_head,omitempty" jsonschema:"resolved full Git commit ID at job start, when resolvable"`
+	EndHead                 string `json:"end_head,omitempty" jsonschema:"resolved full Git commit ID at job completion"`
+	HeadChanged             bool   `json:"head_changed" jsonschema:"true when HEAD moved between job start and completion"`
+	CommitsAhead            *int   `json:"commits_ahead,omitempty" jsonschema:"number of commits reachable from end_head but not start_head; omitted when start_head is unavailable"`
+	CommittedFilesChanged   *int   `json:"committed_files_changed,omitempty" jsonschema:"tracked files changed between start_head and end_head; 0 when HEAD did not move"`
+	CommittedInsertions     *int   `json:"committed_insertions,omitempty" jsonschema:"lines inserted in committed diff between start_head and end_head"`
+	CommittedDeletions      *int   `json:"committed_deletions,omitempty" jsonschema:"lines deleted in committed diff between start_head and end_head"`
+	StartWorktreeDirty      *bool  `json:"start_worktree_dirty,omitempty" jsonschema:"whether tracked files in the worktree were already modified when the job started; absent if unknown"`
+	EndWorktreeDirty        *bool  `json:"end_worktree_dirty,omitempty" jsonschema:"whether tracked files in the worktree were modified when the job ended (untracked files excluded); absent if unavailable"`
+	UncommittedFilesChanged *int   `json:"uncommitted_files_changed,omitempty" jsonschema:"tracked working-tree files differing from end_head; reported only when worktree_basis is clean_start and omitted when preexisting_dirty or unknown"`
+	UncommittedInsertions   *int   `json:"uncommitted_insertions,omitempty" jsonschema:"lines inserted in tracked working-tree diff against end_head; reported only when worktree_basis is clean_start"`
+	UncommittedDeletions    *int   `json:"uncommitted_deletions,omitempty" jsonschema:"lines deleted in tracked working-tree diff against end_head; reported only when worktree_basis is clean_start"`
+	WorktreeBasis           string `json:"worktree_basis" jsonschema:"clean_start when uncommitted diff is attributable to this job window, preexisting_dirty when the worktree was already dirty at start (uncommitted counts omitted to avoid false attribution), or unknown when start cleanliness was not recorded"`
+}
+
 // ProcessOutcome describes agy, never a shell command launched by the model.
 type ProcessOutcome struct {
-	Source            string     `json:"source" jsonschema:"supervisor; observes the agy CLI process, not individual model tool commands"`
-	PID               int        `json:"pid,omitempty" jsonschema:"agy process ID when it was started"`
-	StartedAt         *time.Time `json:"started_at,omitempty" jsonschema:"time the supervisor started agy; absent when spawning failed"`
-	EndedAt           time.Time  `json:"ended_at" jsonschema:"time the supervisor reaped agy or observed spawn failure"`
-	ExitCode          *int       `json:"exit_code" jsonschema:"observed agy exit status with shell-style signal codes; null if spawning failed"`
-	SignalTermination *bool      `json:"signal_termination,omitempty" jsonschema:"whether AGY was terminated by a signal according to the OS wait status; absent on old receipts or when spawning failed"`
-	TimedOut          bool       `json:"timed_out" jsonschema:"the supervisor deadline caused process termination"`
-	Cancelled         bool       `json:"cancelled" jsonschema:"the supervisor cancellation caused process termination"`
-	EndGitHead        string     `json:"end_git_head,omitempty" jsonschema:"full Git commit object ID of execution_cwd observed when the job ended; absent outside Git or when unavailable"`
-	EndGitBranch      string     `json:"end_git_branch,omitempty" jsonschema:"git branch of execution_cwd observed when the job ended; absent outside Git or on detached HEAD"`
+	Source            string            `json:"source" jsonschema:"supervisor; observes the agy CLI process, not individual model tool commands"`
+	PID               int               `json:"pid,omitempty" jsonschema:"agy process ID when it was started"`
+	StartedAt         *time.Time        `json:"started_at,omitempty" jsonschema:"time the supervisor started agy; absent when spawning failed"`
+	EndedAt           time.Time         `json:"ended_at" jsonschema:"time the supervisor reaped agy or observed spawn failure"`
+	ExitCode          *int              `json:"exit_code" jsonschema:"observed agy exit status with shell-style signal codes; null if spawning failed"`
+	SignalTermination *bool             `json:"signal_termination,omitempty" jsonschema:"whether AGY was terminated by a signal according to the OS wait status; absent on old receipts or when spawning failed"`
+	TimedOut          bool              `json:"timed_out" jsonschema:"the supervisor deadline caused process termination"`
+	Cancelled         bool              `json:"cancelled" jsonschema:"the supervisor cancellation caused process termination"`
+	EndGitHead        string            `json:"end_git_head,omitempty" jsonschema:"full Git commit object ID of execution_cwd observed when the job ended; absent outside Git or when unavailable"`
+	EndGitBranch      string            `json:"end_git_branch,omitempty" jsonschema:"git branch of execution_cwd observed when the job ended; absent outside Git or on detached HEAD"`
+	GitChangeSummary  *GitChangeSummary `json:"git_change_summary,omitempty" jsonschema:"grounded before/after Git change summary for execution_cwd; omits uncommitted counts when worktree was dirty or unknown at start"`
 }
 
 // ExitSentinel maps the observed process exit to the job completion code.

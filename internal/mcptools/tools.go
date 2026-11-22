@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
 	"github.com/tphakala/agy-mcp/v2/internal/manager"
 )
 
@@ -116,6 +117,7 @@ const (
 	toolAgyCancel    = "agy_cancel"
 	toolAgyRunSync   = ToolAgyRunSync
 	toolAgyWait      = "agy_wait"
+	toolAgyWaitAny   = "agy_wait_any"
 	toolListModels   = "list_models"
 	toolListAgents   = "list_agents"
 	toolListSessions = "list_sessions"
@@ -327,8 +329,9 @@ type statusOutput struct {
 	GitBranch    string `json:"git_branch,omitempty" jsonschema:"git branch of execution_cwd when inside a git repository"`
 	GitHead      string `json:"git_head,omitempty" jsonschema:"git commit SHA of execution_cwd when inside a git repository"`
 	GitDirty     *bool  `json:"git_dirty,omitempty" jsonschema:"true when the git worktree at execution_cwd has uncommitted changes"`
-	EndGitBranch string `json:"end_git_branch,omitempty" jsonschema:"git branch of execution_cwd observed when the job reached a terminal state"`
-	EndGitHead   string `json:"end_git_head,omitempty" jsonschema:"full Git commit object ID of execution_cwd observed when the job reached a terminal state; pass directly as expected_git_head to follow-up jobs"`
+	EndGitBranch     string                     `json:"end_git_branch,omitempty" jsonschema:"git branch of execution_cwd observed when the job reached a terminal state"`
+	EndGitHead       string                     `json:"end_git_head,omitempty" jsonschema:"full Git commit object ID of execution_cwd observed when the job reached a terminal state; pass directly as expected_git_head to follow-up jobs"`
+	GitChangeSummary *jobstore.GitChangeSummary `json:"git_change_summary,omitempty" jsonschema:"grounded before/after Git change summary for execution_cwd observed on terminal jobs; omits uncommitted diff counts when the worktree was already dirty or unknown at start"`
 	// StepType answers "what is it doing" for a running job, which is the whole
 	// point of polling one. It reaches the wire as well as the progress
 	// notification because Claude Code never surfaces notifications to the model.
@@ -406,6 +409,7 @@ func toStatusOutput(st manager.Status) statusOutput {
 		GitDirty:             st.GitDirty,
 		EndGitBranch:         st.EndGitBranch,
 		EndGitHead:           st.EndGitHead,
+		GitChangeSummary:     st.GitChangeSummary,
 	}
 	if u := st.Usage; u != nil {
 		out.Usage = &usageOutput{
@@ -808,6 +812,7 @@ func newServerWithJobStarter(mgr *manager.Manager, logger *log.Logger, start fun
 
 	registerRunSync(s, mgr, start)
 	registerWait(s, mgr)
+	registerWaitAny(s, mgr)
 	registerUsage(s, mgr)
 	registerArtifacts(s, mgr)
 	registerProjects(s, mgr)

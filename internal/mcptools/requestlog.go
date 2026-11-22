@@ -141,7 +141,7 @@ func writeRequestLog(logger *log.Logger, entry requestLogEntry) {
 
 func loggedToolName(name string) string {
 	switch name {
-	case toolAgyRun, toolAgyRunSync, toolAgyStatus, toolAgyWait, toolAgyCancel,
+	case toolAgyRun, toolAgyRunSync, toolAgyStatus, toolAgyWait, toolAgyWaitAny, toolAgyCancel,
 		toolAgyUsage, toolListModels, toolListAgents, toolListSessions,
 		toolAgyListArtifacts, toolAgyReadArtifact, toolAgyCreateProject, toolAgyListProjects, toolAgySelectProject, toolAgyResolveWorkspace,
 		toolAgyListJobs, toolAgyGetResult, toolAgyInfo, toolAgyEvents, toolAgyLogs, toolAgyVerification,

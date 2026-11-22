@@ -292,10 +292,10 @@ func runWithCleanup(jobDir string, grace, drainWait time.Duration, cleanup proce
 	if err := cmd.Start(); err != nil {
 		_ = pw.Close()
 		_, _ = fmt.Fprintf(errF, "start agy: %v\n", err)
-		endHead, endBranch := captureEndGitMetadata(gitCwd)
+		endHead, endBranch, changeSummary := captureEndGitOutcome(gitCwd, m.GitHead, m.GitDirty)
 		_ = jobstore.WriteProcessDir(jobDir, jobstore.ProcessOutcome{
 			Source: jobstore.ProcessOutcomeSource, EndedAt: time.Now().UTC(),
-			EndGitHead: endHead, EndGitBranch: endBranch,
+			EndGitHead: endHead, EndGitBranch: endBranch, GitChangeSummary: changeSummary,
 		})
 		_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
 		return err
@@ -422,13 +422,14 @@ func runWithCleanup(jobDir string, grace, drainWait time.Duration, cleanup proce
 	// timedOut/cancelled are closed before signalling, so Wait can observe them.
 	// Guarding on waitErr != nil keeps a job that finished naturally at the instant
 	// the timer fired (a natural success has waitErr == nil) from being mislabeled.
-	endHead, endBranch := captureEndGitMetadata(gitCwd)
+	endHead, endBranch, changeSummary := captureEndGitOutcome(gitCwd, m.GitHead, m.GitDirty)
 	receipt := jobstore.ProcessOutcome{
 		Source: jobstore.ProcessOutcomeSource, PID: cmd.Process.Pid, StartedAt: new(startedAt), EndedAt: endedAt, ExitCode: new(code),
 		SignalTermination: new(signalTermination),
 		TimedOut:          waitErr != nil && closed(timedOut), Cancelled: waitErr != nil && closed(cancelled) && !closed(timedOut),
 		EndGitHead:        endHead,
 		EndGitBranch:      endBranch,
+		GitChangeSummary:  changeSummary,
 	}
 	// Publish the process outcome before any terminal result. If the supervisor
 	// stops before writing exit_code, recovery can still classify the job.
