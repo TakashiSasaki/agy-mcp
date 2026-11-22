@@ -193,6 +193,29 @@ func TestCloudProjectChoicesRetainAllRootsForFolderQuery(t *testing.T) {
 	}
 }
 
+func TestCloudProjectChoicesOrderDuplicatesByActivity(t *testing.T) {
+	choices := cloudProjectChoices([]manager.ProjectInfo{
+		{ID: "proj-empty", Name: "agy-mcp", Root: "/data/agy-mcp-old", ConversationCount: 0},
+		{ID: "proj-active", Name: "agy-mcp", Root: "/data/agy-mcp", ConversationCount: 30, LastActiveTime: "2026-11-22T05:00:00Z"},
+		{ID: "proj-mid", Name: "agy-mcp", Root: "/data/agy-mcp-mid", ConversationCount: 5, LastActiveTime: "2026-11-21T01:00:00Z"},
+	}, "agy-mcp")
+	if len(choices) != 3 {
+		t.Fatalf("got %d choices, want 3", len(choices))
+	}
+	wantOrder := []string{"proj-active", "proj-mid", "proj-empty"}
+	for i, want := range wantOrder {
+		if choices[i].ID != want {
+			t.Fatalf("choices[%d].ID = %q, want %q (all=%+v)", i, choices[i].ID, want, choices)
+		}
+	}
+	if !strings.Contains(choices[0].Label, "30 conversations") || !strings.Contains(choices[0].Label, "2026-11-22T05:00:00Z") {
+		t.Errorf("active choice label missing activity details: %q", choices[0].Label)
+	}
+	if choices[0].ConversationCount != 30 || choices[2].ConversationCount != 0 {
+		t.Errorf("choice conversation counts not preserved: %+v", choices)
+	}
+}
+
 func assertProjectForm(t *testing.T, req *mcp.ElicitRequest) {
 	t.Helper()
 	data, err := json.Marshal(req.Params.RequestedSchema)

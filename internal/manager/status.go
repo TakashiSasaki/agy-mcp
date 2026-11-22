@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -92,8 +93,10 @@ const (
 // Model provenance sources reported in Status.SelectedModelSource and
 // Status.EffectiveModelSource.
 const (
-	ModelSourceUnknown = "unknown"
-	ModelSourceCLIInit = "cli_init"
+	ModelSourceUnknown   = "unknown"
+	ModelSourceCLIInit   = "cli_init"
+	ModelSourceCLIResult = "cli_result"
+	ModelSourceCLIStep   = "cli_step"
 )
 
 // Status is the observable state of a job.
@@ -271,7 +274,8 @@ func (m *Manager) Status(id string) (Status, error) {
 	// markStreamJSON, which is why streamJSONRun can read it as a marker). So
 	// the fields below are still absent until the stream supplies them, and
 	// none may be read as "the run has begun reporting".
-	if prog, ok := jobstore.ReadProgressDir(dir); ok {
+	prog, hasProgress := jobstore.ReadProgressDir(dir)
+	if hasProgress {
 		if st.ConversationID == "" {
 			st.ConversationID = prog.ConversationID
 		}
@@ -279,11 +283,16 @@ func (m *Manager) Status(id string) (Status, error) {
 			st.SelectedModel = prog.InitModel
 			st.SelectedModelSource = ModelSourceCLIInit
 		}
+		if prog.EffectiveModel != "" {
+			st.EffectiveModel = new(prog.EffectiveModel)
+			st.EffectiveModelSource = ModelSourceCLIStep
+		}
 		st.StepType = prog.StepType
 		st.ToolName = prog.ToolName
 		st.ProgressUpdatedAt = prog.UpdatedAt
 		st.StepIndex = prog.StepIndex
 	}
+	reconcileProgressFromEvents(dir, hasProgress, &st)
 
 	if code, ok := m.store.ExitCode(id); ok {
 		return retainedStatus(dir, m.statusFromExitCode(dir, meta, st, terminalExit(dir, code), true))
@@ -310,6 +319,122 @@ func (m *Manager) Status(id string) (Status, error) {
 	// classifying the outcome, so a recovered job's elapsed does not keep growing.
 	st.Elapsed = m.frozenElapsed(meta, st.Elapsed, false)
 	return retainedStatus(dir, recoverInterrupted(dir, meta, st))
+}
+
+// eventsTailScanBytes bounds how much of the end of events.ndjson
+// reconcileProgressFromEvents scans when progress.json is missing or behind.
+const eventsTailScanBytes int64 = 64 << 10
+
+// reconcileProgressFromEvents keeps Status progress fields synchronized with
+// the event journal tail when progress.json is absent or lagged behind
+// events.ndjson (for example if an atomic progress rewrite failed or was
+// delayed while events continued appending).
+func reconcileProgressFromEvents(dir string, hasProgress bool, st *Status) {
+	eventsPath := filepath.Join(dir, jobstore.EventsFile)
+	info, err := os.Stat(eventsPath)
+	if err != nil || info.Size() == 0 {
+		return
+	}
+	// Fast path: when progress.json already exists with a timestamp newer than
+	// events.ndjson's modification time, progress.json is at least as fresh.
+	if hasProgress && !st.ProgressUpdatedAt.IsZero() && info.ModTime().Before(st.ProgressUpdatedAt) {
+		return
+	}
+	f, err := os.Open(eventsPath)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+
+	size := info.Size()
+	start := max(int64(0), size-eventsTailScanBytes)
+	if start > 0 {
+		if _, err := f.Seek(start, io.SeekStart); err != nil {
+			return
+		}
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, eventsTailScanBytes+1))
+	if err != nil || len(buf) == 0 {
+		return
+	}
+	if start > 0 {
+		// Drop the potentially truncated first line when seeking mid-file.
+		if nl := bytes.IndexByte(buf, '\n'); nl >= 0 {
+			buf = buf[nl+1:]
+		} else {
+			return
+		}
+	}
+
+	haveStep := hasProgress && !st.ProgressUpdatedAt.IsZero()
+	for len(buf) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(buf, '\n'); nl >= 0 {
+			line = buf[:nl]
+			buf = buf[nl+1:]
+		} else {
+			line = buf
+			buf = nil
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var rec jobstore.JournalRecord
+		if json.Unmarshal(line, &rec) != nil || len(rec.Event) == 0 {
+			continue
+		}
+		var ev streamjson.Event
+		if json.Unmarshal(rec.Event, &ev) != nil || ev.Kind == "" {
+			continue
+		}
+		if st.ConversationID == "" {
+			if cid := ev.ConversationIDOf(); cid != "" {
+				st.ConversationID = cid
+			}
+		}
+		switch ev.Kind {
+		case streamjson.EventInit:
+			if ev.Init != nil && ev.Init.Model != "" && st.SelectedModel == "" {
+				st.SelectedModel = ev.Init.Model
+				st.SelectedModelSource = ModelSourceCLIInit
+			}
+		case streamjson.EventStepUpdate:
+			su := ev.StepUpdate
+			if su == nil {
+				continue
+			}
+			if em := su.EffectiveModelOf(); em != "" && st.EffectiveModel == nil {
+				st.EffectiveModel = new(em)
+				st.EffectiveModelSource = ModelSourceCLIStep
+			}
+			// Advance progress whenever this step is strictly ahead of what
+			// progress.json recorded, or is a newer heartbeat on the same step.
+			newerStep := !haveStep || su.StepIndex > st.StepIndex
+			newerBeat := su.StepIndex == st.StepIndex && !rec.ObservedAt.IsZero() && rec.ObservedAt.After(st.ProgressUpdatedAt)
+			if newerStep || newerBeat {
+				st.StepIndex = su.StepIndex
+				st.StepType = su.StepType
+				if tn := su.ToolNameOf(); tn != "" {
+					st.ToolName = tn
+				}
+				if !rec.ObservedAt.IsZero() && rec.ObservedAt.After(st.ProgressUpdatedAt) {
+					st.ProgressUpdatedAt = rec.ObservedAt.UTC()
+				}
+				haveStep = true
+			}
+		case streamjson.EventResult:
+			if ev.Result != nil {
+				if em := ev.Result.EffectiveModelOf(); em != "" {
+					st.EffectiveModel = new(em)
+					st.EffectiveModelSource = ModelSourceCLIResult
+				}
+			}
+			if !rec.ObservedAt.IsZero() && rec.ObservedAt.After(st.ProgressUpdatedAt) {
+				st.ProgressUpdatedAt = rec.ObservedAt.UTC()
+			}
+		}
+	}
 }
 
 // A collector may detach the job after Status loaded its metadata. The live
@@ -1011,6 +1136,10 @@ func carryResultMetadata(st Status, res streamjson.Result) Status {
 	}
 	if st.JobUsage == nil && res.Usage != nil && st.UsageScope == streamjson.UsageScopeJob {
 		st.JobUsage = res.Usage
+	}
+	if em := res.EffectiveModelOf(); em != "" {
+		st.EffectiveModel = new(em)
+		st.EffectiveModelSource = ModelSourceCLIResult
 	}
 	return st
 }

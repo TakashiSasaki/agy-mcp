@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -363,7 +364,8 @@ func (m *Manager) resolveProjectTarget(query, current string) (*ProjectInfo, err
 	}
 	var best *ProjectInfo
 	bestRank := 0
-	ambiguous := false
+	var matches []*ProjectInfo
+	seenMatch := make(map[string]bool)
 	for _, project := range projects {
 		if !project.IsCloudSynced {
 			continue
@@ -381,13 +383,53 @@ func (m *Manager) resolveProjectTarget(query, current string) (*ProjectInfo, err
 		}
 		switch {
 		case rank > bestRank:
-			best, bestRank, ambiguous = project, rank, false
-		case rank == bestRank && project.ID != best.ID:
-			ambiguous = true
+			best, bestRank = project, rank
+			matches = []*ProjectInfo{project}
+			clear(seenMatch)
+			seenMatch[project.ID] = true
+		case rank == bestRank && !seenMatch[project.ID]:
+			seenMatch[project.ID] = true
+			matches = append(matches, project)
 		}
 	}
-	if ambiguous {
-		return nil, fmt.Errorf("target project %q is ambiguous. Pass its project ID", query)
+	if len(matches) > 1 {
+		stats, _ := m.GetProjectConversationStats()
+		candidates := make([]ProjectInfo, 0, len(matches))
+		for _, proj := range matches {
+			c := *proj
+			if s, ok := stats[c.ID]; ok {
+				c.ConversationCount = s.Count
+				c.LastActiveTime = s.LastActive
+			}
+			candidates = append(candidates, c)
+		}
+		slices.SortFunc(candidates, func(a, b ProjectInfo) int {
+			if a.ConversationCount != b.ConversationCount {
+				if a.ConversationCount > b.ConversationCount {
+					return -1
+				}
+				return 1
+			}
+			if a.LastActiveTime != b.LastActiveTime {
+				if a.LastActiveTime > b.LastActiveTime {
+					return -1
+				}
+				return 1
+			}
+			if a.Root != b.Root {
+				return strings.Compare(a.Root, b.Root)
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
+		parts := make([]string, 0, len(candidates))
+		for _, c := range candidates {
+			if c.LastActiveTime != "" {
+				parts = append(parts, fmt.Sprintf("%s (%s, %d conversations, last active %s)", c.ID, c.Root, c.ConversationCount, c.LastActiveTime))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s (%s, %d conversations)", c.ID, c.Root, c.ConversationCount))
+			}
+		}
+		return nil, fmt.Errorf("target project %q is ambiguous. Pass its project ID. Candidates (most active first): %s", query, strings.Join(parts, "; "))
 	}
 	if best == nil {
 		return nil, fmt.Errorf("target project %q must be a registered cloud project", query)

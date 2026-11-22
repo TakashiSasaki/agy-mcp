@@ -129,6 +129,12 @@ func (m *Manager) ListProjects(query string, syncFilter ...string) ([]ProjectInf
 		if lowerA != lowerB {
 			return lowerA < lowerB
 		}
+		if a.ConversationCount != b.ConversationCount {
+			return a.ConversationCount > b.ConversationCount
+		}
+		if a.LastActiveTime != b.LastActiveTime {
+			return a.LastActiveTime > b.LastActiveTime
+		}
 		if a.Root != b.Root {
 			return a.Root < b.Root
 		}

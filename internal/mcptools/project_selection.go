@@ -19,9 +19,11 @@ type selectProjectInput struct {
 }
 
 type projectChoice struct {
-	ID    string   `json:"id" jsonschema:"registered cloud project ID to pass as project to a run tool"`
-	Label string   `json:"label" jsonschema:"display name for the user, with identifying details when names are shared"`
-	Roots []string `json:"roots" jsonschema:"registered root directories on the server for this project; use as workspace hints"`
+	ID                string   `json:"id" jsonschema:"registered cloud project ID to pass as project to a run tool"`
+	Label             string   `json:"label" jsonschema:"display name for the user, with identifying details and activity when names are shared"`
+	Roots             []string `json:"roots" jsonschema:"registered root directories on the server for this project; use as workspace hints"`
+	ConversationCount int      `json:"conversation_count,omitempty" jsonschema:"total number of conversation sessions recorded for this project"`
+	LastActiveTime    string   `json:"last_active_time,omitempty" jsonschema:"RFC3339 timestamp of the most recent conversation turn or update in this project"`
 }
 
 type selectProjectOutput struct {
@@ -111,13 +113,45 @@ func cloudProjectChoices(projects []manager.ProjectInfo, query string) []project
 			unique = append(unique, project)
 		}
 	}
+	slices.SortFunc(unique, func(a, b *manager.ProjectInfo) int {
+		la, lb := strings.ToLower(a.Name), strings.ToLower(b.Name)
+		if la != lb {
+			return strings.Compare(la, lb)
+		}
+		if a.ConversationCount != b.ConversationCount {
+			if a.ConversationCount > b.ConversationCount {
+				return -1
+			}
+			return 1
+		}
+		if a.LastActiveTime != b.LastActiveTime {
+			if a.LastActiveTime > b.LastActiveTime {
+				return -1
+			}
+			return 1
+		}
+		if a.Root != b.Root {
+			return strings.Compare(a.Root, b.Root)
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
 	choices := make([]projectChoice, 0, len(unique))
 	for _, project := range unique {
 		label := project.Name
 		if nameCount[strings.ToLower(project.Name)] > 1 {
-			label = fmt.Sprintf("%s (%s, %s)", project.Name, project.Root, project.ID)
+			if project.LastActiveTime != "" {
+				label = fmt.Sprintf("%s (%s, %d conversations, last active %s, %s)", project.Name, project.Root, project.ConversationCount, project.LastActiveTime, project.ID)
+			} else {
+				label = fmt.Sprintf("%s (%s, %d conversations, %s)", project.Name, project.Root, project.ConversationCount, project.ID)
+			}
 		}
-		choices = append(choices, projectChoice{ID: project.ID, Label: label, Roots: roots[project.ID]})
+		choices = append(choices, projectChoice{
+			ID:                project.ID,
+			Label:             label,
+			Roots:             roots[project.ID],
+			ConversationCount: project.ConversationCount,
+			LastActiveTime:    project.LastActiveTime,
+		})
 	}
 	return choices
 }

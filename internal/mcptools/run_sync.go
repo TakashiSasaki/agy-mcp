@@ -11,24 +11,20 @@ import (
 
 const (
 	// syncWaitCeiling is the built-in inline-wait ceiling for agy_run_sync and
-	// agy_wait. It sits well below the ~120s per-call timeout common MCP clients
-	// (Claude Code among them) impose on a single tool call. Staying under that
-	// ceiling is what lets agy-mcp's own graceful still-running result reach the
-	// caller before the client abandons the call: that result carries the job_id
-	// needed to reconcile the run with agy_wait or agy_status, whereas the client's
-	// synthesized "timed out" failure discards agy-mcp's response and the job_id
-	// with it, orphaning a job that is still running under its detached supervisor.
+	// agy_wait. Standard MCP clients commonly enforce a ~60s per-call timeout
+	// (DEADLINE_EXCEEDED), so 45s leaves a safe margin for agy-mcp's graceful
+	// still-running response (carrying job_id) to reach the caller before the
+	// client abandons the call and orphans the running job.
 	//
-	// The measured client cap is not perfectly deterministic (in one session a call
-	// was abandoned at ~120s while another returned at ~157s), and progress
-	// notifications do not extend it, so the ceiling keeps a wide margin rather than
-	// sitting at the edge. See issue #178 for the characterization.
-	syncWaitCeiling = 90 * time.Second
+	// Progress notifications do not reliably extend client per-call deadlines,
+	// so the ceiling keeps headroom below 60s. Clients with longer or shorter
+	// timeouts can override it via AGY_MCP_SYNC_WAIT_CAP. See issue #178.
+	syncWaitCeiling = 45 * time.Second
 
 	// envSyncWaitCap overrides syncWaitCeiling for a client whose per-call timeout
-	// differs from Claude Code's: one that tolerates longer calls can raise it, a
-	// stricter one can lower it. The value is a Go duration; anything that does not
-	// parse as a positive duration is ignored and the built-in ceiling stands.
+	// differs from the ~60s default: one that tolerates longer calls can raise it,
+	// a stricter one can lower it. The value is a Go duration; anything that does
+	// not parse as a positive duration is ignored and the built-in ceiling stands.
 	envSyncWaitCap = "AGY_MCP_SYNC_WAIT_CAP"
 )
 
@@ -51,7 +47,7 @@ func maxSyncWait() time.Duration {
 type runSyncInput struct {
 	IncludeResult *bool `json:"include_result,omitempty" jsonschema:"include terminal result body (default true); false returns metadata without collecting the job; retrieve text with agy_get_result"`
 	runInput
-	Wait         string `json:"wait,omitempty" jsonschema:"maximum wait as a positive Go duration such as 30s or 1m. Omitted or empty uses the effective ceiling (default 90s, see agy_info.max_inline_wait). Larger values clamp to the ceiling"`
+	Wait         string `json:"wait,omitempty" jsonschema:"maximum wait as a positive Go duration such as 30s or 45s. Omitted or empty uses the effective ceiling (default 45s, see agy_info.max_inline_wait). Larger values clamp to the ceiling"`
 	WaitForCloud bool   `json:"wait_for_cloud,omitempty" jsonschema:"also wait for the cloud receipt to settle (default false). A wait observes a refresh initiated separately by an operator"`
 }
 
@@ -68,17 +64,11 @@ func registerRunSync(s *toolServer, mgr *manager.Manager, start func(manager.Sta
 		Name:        toolAgyRunSync,
 		Title:       "Delegate to agy (wait inline)",
 		Annotations: annDelegate,
-		Description: "Delegate a prompt to an agy model and wait for execution (bounded by wait). Pass wait_for_cloud true to also wait for the cloud receipt. " +
-			"Use when the answer is needed before your next step AND the task is bounded enough to finish within the wait: " +
-			"a focused peer review, a second opinion, a rubber-duck question. " +
-			"For open-ended work that routinely runs past the wait cap (web research, a whole-codebase review), " +
-			"and for parallel work, prefer agy_run. Both run tools persist the conversation locally and report cloud sync separately. " +
-			"If execution outlives the wait, use agy_wait or agy_status with the returned job_id. " +
-			"If a transport failure could make job creation ambiguous, supply idempotency_key and reuse it on the retry. " +
-			"Streams progress notifications while waiting when the client asks for them. include_result false omits terminal text and leaves it uncollected for agy_get_result. " +
-			"The delegated agent runs with permission checks disabled: it can edit files under cwd and under any " +
-			"dirs, and may reach the network. Say so in the prompt if the run must not touch the repo. " +
-			"For work that may be skipped (a peer review, a second opinion, a rubber-duck pass), check agy_usage and pass priority optional so the run is refused while quota is low.",
+		Description: "Delegate a prompt to an agy model and wait inline (bounded by wait; pass wait_for_cloud true to also wait for cloud confirmation). " +
+			"Use for bounded tasks expected to finish within the wait (focused peer review, second opinion, rubber-duck); prefer agy_run for long, open-ended, or parallel tasks. " +
+			"If execution outlives wait, follow the returned job_id with agy_wait or agy_status. " +
+			"Streams progress notifications when requested. include_result false omits terminal text and leaves it uncollected for agy_get_result. " +
+			"Check agy_usage before skippable work with priority optional.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in runSyncInput) (*mcp.CallToolResult, runSyncOutput, error) {
 		wait, err := parseWait(in.Wait)
 		if err != nil {

@@ -86,16 +86,46 @@ type Init struct {
 	PermissionMode string `json:"permission_mode,omitempty"`
 }
 
+// ToolInfo carries nested tool invocation metadata emitted on step_update
+// events (e.g. tool_info.name when tool_name is absent).
+type ToolInfo struct {
+	Name string `json:"name,omitempty"`
+}
+
 // StepUpdate is the payload of a step_update event.
 type StepUpdate struct {
-	ConversationID  string  `json:"conversation_id,omitempty"`
-	StepIndex       int     `json:"step_index"`
-	State           string  `json:"state,omitempty"`
-	StepType        string  `json:"step_type,omitempty"`
-	TextDelta       string  `json:"text_delta,omitempty"`
-	DurationSeconds float64 `json:"duration_seconds,omitempty"`
-	ToolName        string  `json:"tool_name,omitempty"`
-	Usage           *Usage  `json:"usage,omitempty"`
+	ConversationID  string    `json:"conversation_id,omitempty"`
+	StepIndex       int       `json:"step_index"`
+	State           string    `json:"state,omitempty"`
+	StepType        string    `json:"step_type,omitempty"`
+	TextDelta       string    `json:"text_delta,omitempty"`
+	DurationSeconds float64   `json:"duration_seconds,omitempty"`
+	ToolName        string    `json:"tool_name,omitempty"`
+	ToolInfo        *ToolInfo `json:"tool_info,omitempty"`
+	Model           string    `json:"model,omitempty"`
+	EffectiveModel  string    `json:"effective_model,omitempty"`
+	Usage           *Usage    `json:"usage,omitempty"`
+}
+
+// ToolNameOf returns the tool name carried by a step_update, checking tool_name
+// first and falling back to tool_info.name.
+func (s StepUpdate) ToolNameOf() string {
+	if s.ToolName != "" {
+		return s.ToolName
+	}
+	if s.ToolInfo != nil {
+		return s.ToolInfo.Name
+	}
+	return ""
+}
+
+// EffectiveModelOf returns any post-generation execution model reported on the
+// step_update payload, or "" when absent.
+func (s StepUpdate) EffectiveModelOf() string {
+	if s.EffectiveModel != "" {
+		return s.EffectiveModel
+	}
+	return s.Model
 }
 
 // Result is the payload of the terminal result event.
@@ -107,6 +137,8 @@ type Result struct {
 	Error            string          `json:"error,omitempty"`
 	DurationSeconds  float64         `json:"duration_seconds,omitempty"`
 	NumTurns         int             `json:"num_turns,omitempty"`
+	Model            string          `json:"model,omitempty"`
+	EffectiveModel   string          `json:"effective_model,omitempty"`
 	Usage            *Usage          `json:"usage,omitempty"`
 	JobUsage         *Usage          `json:"job_usage,omitempty"`
 	UsageScope       string          `json:"usage_scope,omitempty"`
@@ -119,6 +151,15 @@ type Result struct {
 	// (internal/supervisor/stream.go), so a field missing here never reaches
 	// result.json.
 	FinishedReason string `json:"finished_reason,omitempty"`
+}
+
+// EffectiveModelOf returns any post-generation execution model reported on the
+// terminal result payload, or "" when absent.
+func (r Result) EffectiveModelOf() string {
+	if r.EffectiveModel != "" {
+		return r.EffectiveModel
+	}
+	return r.Model
 }
 
 // Event is one decoded line of the stream. agy sets exactly one payload pointer,

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -55,6 +56,11 @@ func (m *Manager) cloudDir() string {
 	return filepath.Join(filepath.Dir(m.conversationsDBPath), cloudProfileDir)
 }
 
+// cloudGateRetryBudget bounds how long cloudAdmission retries acquiring the
+// profile admission gate when another parallel admission or brief sync step
+// holds it. Package variable so tests can shorten it.
+var cloudGateRetryBudget = 2500 * time.Millisecond
+
 func (m *Manager) tryCloudLock(name string) (*os.File, error) {
 	f, err := os.OpenFile(filepath.Join(m.cloudDir(), name+".lock"), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
@@ -66,6 +72,37 @@ func (m *Manager) tryCloudLock(name string) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// acquireCloudGate attempts to acquire the profile admission lock, retrying
+// with jittered backoff up to budget so concurrent agy_run fan-outs absorb
+// transient admission lock contention instead of failing immediately.
+func (m *Manager) acquireCloudGate(budget time.Duration) (*os.File, time.Duration, error) {
+	gate, err := m.tryCloudLock(cloudGateName)
+	if err != nil || gate != nil || budget <= 0 {
+		return gate, 0, err
+	}
+	start := time.Now()
+	backoff := 25 * time.Millisecond
+	const maxBackoff = 200 * time.Millisecond
+	const maxJitter = 25 * time.Millisecond
+	for {
+		elapsed := time.Since(start)
+		remaining := budget - elapsed
+		if remaining <= 0 {
+			return nil, elapsed, nil
+		}
+		sleep := backoff + rand.N(maxJitter)
+		if sleep > remaining {
+			sleep = remaining
+		}
+		time.Sleep(sleep)
+		gate, err = m.tryCloudLock(cloudGateName)
+		if err != nil || gate != nil {
+			return gate, time.Since(start), err
+		}
+		backoff = min(backoff*2, maxBackoff)
+	}
 }
 
 func readCloudJSON[T any](path string) (T, error) {
@@ -258,12 +295,13 @@ func (m *Manager) cloudAdmission(req StartRequest, agy string) (gate *os.File, i
 	if err != nil {
 		return nil, nil, refusedStart("cloud_project_invalid", "change_request", false, err)
 	}
-	gate, err = m.tryCloudLock(cloudGateName)
+	gate, waited, err := m.acquireCloudGate(cloudGateRetryBudget)
 	if err != nil {
 		return nil, nil, refusedStart("cloud_sync_unavailable", "check_configuration", true, fmt.Errorf("open cloud admission gate: %w", err))
 	}
 	if gate == nil {
-		return nil, nil, refusedStart("cloud_sync_busy", "retry_same_request", true, fmt.Errorf("cloud sync or another admission is using the profile"))
+		return nil, nil, refusedStart("cloud_sync_busy", "retry_same_request", true,
+			fmt.Errorf("cloud sync or another admission is using the profile (retried for %s; retryable: retry the same request after a brief pause)", waited.Round(time.Millisecond)))
 	}
 	// Keep the file in this local so named return values cannot lose it on error.
 	lock := gate

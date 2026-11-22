@@ -545,8 +545,8 @@ run would apply edits instead of only planning (MEASURED against agy 1.1.15, 1.1
 prompt. `accept-edits` is forwarded as given; under `--dangerously-skip-permissions`, which every run
 passes, it made no observable difference compared with a run without
 `--mode` (MEASURED against agy 1.4.8: a file write and a shell command were applied either way). `wait` defaults
-to 90s and is silently clamped to that same ceiling. That 90s default is kept below the roughly
-120s per-call timeout common MCP clients (Claude Code included) impose, so agy-mcp's still-running result reaches
+to 45s and is silently clamped to that same ceiling. That 45s default is kept safely below the roughly
+60s per-call timeout common MCP clients impose (`DEADLINE_EXCEEDED`), so agy-mcp's still-running result reaches
 the caller inline instead of being lost to a client-synthesized timeout (set `AGY_MCP_SYNC_WAIT_CAP`
 to a Go duration to raise or lower the ceiling for a client with a different per-call limit), and it
 bounds only the inline wait, never the job itself.
@@ -652,7 +652,7 @@ The exit code is meant for a setup script or CI: `0` when nothing is broken (a w
 
 On POSIX, both wait subcommands install their SIGINT/SIGTERM handler only after parsing flags, resolving the job state directory and building the wait manager (and hook-wait also reads its payload from stdin first), so a signal sent immediately after launch can land before the handler exists and kill the process outright, losing the interrupt exit code. A parent that intends to interrupt a wait can close that window by setting `AGY_MCP_WAIT_READY_FILE`: the subcommand creates that file the moment the handler is in place, so waiting for it to appear makes the signal deliverable. Leave it unset and nothing is written. Three caveats, because existence is the entire signal: the path must be absolute (a relative one resolves against each process's own working directory, and hook-wait runs from the session cwd), it must be fresh and unique per invocation (a file left from an earlier run satisfies the wait immediately and hands back the race), and the parent still needs its own timeout, since both subcommands have exit paths that return before any handler is armed. An existing file at that path is refused rather than overwritten, so pointing the variable at something that matters destroys nothing; that protects the file, not the handshake, which is why the path has to be fresh.
 
-MCP clients can call `agy_wait` with the `job_id` from either run tool. It waits for execution, bounded by `wait`. Pass `wait_for_cloud: true` to observe cloud confirmation within the same deadline. The default and ceiling are 90s, configurable with `AGY_MCP_SYNC_WAIT_CAP`. To wait another window, call `agy_wait` with the same `job_id`.
+MCP clients can call `agy_wait` with the `job_id` from either run tool. It waits for execution, bounded by `wait`. Pass `wait_for_cloud: true` to observe cloud confirmation within the same deadline. The default and ceiling are 45s, configurable with `AGY_MCP_SYNC_WAIT_CAP`. To wait another window, call `agy_wait` with the same `job_id`.
 
 ## HTTP mode
 
@@ -696,7 +696,7 @@ v2 requires agy 1.1.15 and drives it through `--output-format stream-json`. The 
 | `AGY_MCP_STATE_DIR` | `$XDG_STATE_HOME/agy-mcp` or `~/.local/state/agy-mcp` | job state directory |
 | `AGY_MCP_DEFAULT_MODEL` | agy default | default model, as an id (`gemini-3.1-pro-high`), not a display label |
 | `AGY_MCP_HTTP_TOKEN` | (none) | optional bearer token for HTTP mode; empty = unauthenticated |
-| `AGY_MCP_SYNC_WAIT_CAP` | `90s` | inline-wait ceiling for `agy_run_sync` / `agy_wait` (the default when no `wait` is given, and the clamp for a larger one); the 90s default stays below common MCP clients' ~120s per-call timeout, and this variable raises or lowers it; a Go duration that does not parse as positive is ignored |
+| `AGY_MCP_SYNC_WAIT_CAP` | `45s` | inline-wait ceiling for `agy_run_sync` / `agy_wait` (the default when no `wait` is given, and the clamp for a larger one); the 45s default stays safely below common MCP clients' ~60s per-call timeout, and this variable raises or lowers it; a Go duration that does not parse as positive is ignored |
 | `AGY_MCP_CONVERSATION_ID_WAIT` | `5s` | how long `agy_run` blocks waiting for `agy` to emit its stream `init` event and name the conversation id; a Go duration that does not parse as positive is ignored |
 | `AGY_MCP_PROGRESS_HEARTBEAT` | `10s` | heartbeat interval for MCP progress notifications during `agy_wait` / `agy_run_sync` while step type is unchanged; notifications still fire immediately on step changes |
 | `AGY_MCP_USAGE_INTERVAL` | `5m` | how often the server refreshes its quota reading in the background (a Go duration of at least 1m); `0` disables background probing, leaving only explicit `agy_usage` calls to probe; a bad value fails startup |

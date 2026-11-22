@@ -22,7 +22,7 @@ func parseWait(s string) (time.Duration, error) {
 	// parsePositiveDuration is the shared parse-and-positivity half; the wait's own
 	// policy is to clamp a too-large value to the sync cap rather than reject it,
 	// which is where it legitimately diverges from the timeout validator.
-	d, err := parsePositiveDuration("wait", s, "90s")
+	d, err := parsePositiveDuration("wait", s, "45s")
 	if err != nil {
 		return 0, err
 	}
@@ -48,19 +48,25 @@ func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manage
 	token := req.Params.GetProgressToken()
 	lastNotified := time.Duration(-1)
 	lastStepType := ""
+	lastStepIndex := -1
+	lastToolName := ""
 	heartbeat := progressHeartbeat()
 	onTick := func(st manager.Status) {
 		sec := st.Elapsed.Truncate(time.Second)
 		if token == nil {
 			return
 		}
-		stepChanged := st.StepType != "" && st.StepType != lastStepType
+		stepChanged := (st.StepType != "" && st.StepType != lastStepType) ||
+			(st.StepIndex > 0 && st.StepIndex != lastStepIndex) ||
+			(st.ToolName != "" && st.ToolName != lastToolName)
 		heartbeatDue := lastNotified < 0 || sec-lastNotified >= heartbeat
 		if !stepChanged && !heartbeatDue {
 			return
 		}
 		lastNotified = sec
 		lastStepType = st.StepType
+		lastStepIndex = st.StepIndex
+		lastToolName = st.ToolName
 		// Best effort: the result, not the notifications, is the contract. Bound
 		// each send to one poll tick so a client that stopped draining the stream
 		// cannot park the wait loop past its cap.
@@ -70,8 +76,10 @@ func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manage
 		msg := fmt.Sprintf("job %s running (%s)", jobID, sec)
 		if st.State != manager.StateRunning {
 			msg = fmt.Sprintf("job %s execution %s; cloud sync %s", jobID, st.State, st.CloudSyncState)
+		} else if st.StepType == "tool" && st.ToolName != "" {
+			msg += fmt.Sprintf(": %s (step %d)", st.ToolName, st.StepIndex)
 		} else if st.StepType != "" {
-			msg += ": " + st.StepType
+			msg += fmt.Sprintf(": %s (step %d)", st.StepType, st.StepIndex)
 		}
 		_ = req.Session.NotifyProgress(nctx, &mcp.ProgressNotificationParams{
 			ProgressToken: token,
@@ -120,10 +128,14 @@ func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manage
 		// also has to be unambiguous, or a caller reads "not done" as "failed" and
 		// re-sends the same prompt, paying for the work twice.
 		detail := ""
-		if st.ToolName != "" {
+		if st.StepType == "tool" && st.ToolName != "" {
 			detail = fmt.Sprintf(" Last tool: %s (step %d).", st.ToolName, st.StepIndex)
+		} else if st.StepType != "" && st.ToolName != "" {
+			detail = fmt.Sprintf(" Last activity: %s (step %d; last tool: %s).", st.StepType, st.StepIndex, st.ToolName)
 		} else if st.StepType != "" {
 			detail = fmt.Sprintf(" Last activity: %s (step %d).", st.StepType, st.StepIndex)
+		} else if st.ToolName != "" {
+			detail = fmt.Sprintf(" Last tool: %s (step %d).", st.ToolName, st.StepIndex)
 		}
 		out.Note = fmt.Sprintf("wait cap reached; this is not a failure, the job is still running.%s Call agy_wait with this job_id to block until it finishes, or agy_status to check it now. Do not re-send the prompt.", detail)
 	} else if !terminal {

@@ -121,6 +121,9 @@ type Progress struct {
 	// InitModel is the model string agy emitted on its pre-execution stream-json
 	// init event (init.model). Empty when agy omitted it or exited before init.
 	InitModel string `json:"init_model,omitempty"`
+	// EffectiveModel is any post-generation execution model reported on a
+	// step_update or result event. Empty when agy did not emit one.
+	EffectiveModel string `json:"effective_model,omitempty"`
 	// StepIndex is the last CLI step index, exposed by manager.Status alongside
 	// StepType and UpdatedAt. Repeated ACTIVE updates advance the timestamp as
 	// a heartbeat even when the step index stays the same.

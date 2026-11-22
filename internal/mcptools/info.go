@@ -25,7 +25,7 @@ type infoOutput struct {
 	APIVersion         string              `json:"api_version" jsonschema:"version of this diagnostic response contract"`
 	ServerVersion      string              `json:"server_version" jsonschema:"running binary version including fork revision when available"`
 	Runtime            manager.RuntimeInfo `json:"runtime" jsonschema:"effective server defaults, CLI checks, process-local capacity and enforcement capabilities"`
-	MaxInlineWait      string              `json:"max_inline_wait" jsonschema:"maximum duration a wait or synchronous call can block this transport"`
+	MaxInlineWait      string              `json:"max_inline_wait" jsonschema:"maximum safe inline duration a wait or synchronous call can block this transport (built-in 45s, configurable via AGY_MCP_SYNC_WAIT_CAP); pass wait <= max_inline_wait to avoid ~60s MCP client timeouts"`
 	Quota              *quotaSummaryOutput `json:"quota,omitempty" jsonschema:"cached quota reading, if available; this tool never refreshes quota"`
 	ToolNames          []string            `json:"tool_names" jsonschema:"sorted tool names actually registered by this server; compare with the caller's visible tools"`
 	ToolCount          int                 `json:"tool_count" jsonschema:"number of tools in this server's complete catalog"`

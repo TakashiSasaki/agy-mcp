@@ -133,8 +133,11 @@ func TestParseWaitCeiling(t *testing.T) {
 	// non-parallel, so a parent-level t.Setenv is safe and the per-subtest overrides
 	// still win and restore back to "" on cleanup.
 	t.Setenv(envSyncWaitCap, "")
-	if syncWaitCeiling >= 120*time.Second {
-		t.Fatalf("syncWaitCeiling = %v, want it safely below the ~120s MCP client per-call cap", syncWaitCeiling)
+	if syncWaitCeiling >= 60*time.Second {
+		t.Fatalf("syncWaitCeiling = %v, want it safely below the ~60s MCP client per-call cap", syncWaitCeiling)
+	}
+	if syncWaitCeiling != 45*time.Second {
+		t.Fatalf("syncWaitCeiling = %v, want 45s", syncWaitCeiling)
 	}
 
 	t.Run("default is the ceiling", func(t *testing.T) {
@@ -147,12 +150,14 @@ func TestParseWaitCeiling(t *testing.T) {
 		}
 	})
 	t.Run("over-ceiling clamps to the ceiling", func(t *testing.T) {
-		got, err := parseWait("30m")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != syncWaitCeiling {
-			t.Fatalf("clamped wait = %v, want the ceiling %v", got, syncWaitCeiling)
+		for _, raw := range []string{"90s", "30m"} {
+			got, err := parseWait(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != syncWaitCeiling {
+				t.Fatalf("clamped wait(%q) = %v, want the ceiling %v", raw, got, syncWaitCeiling)
+			}
 		}
 	})
 	t.Run("under-ceiling passes through unchanged", func(t *testing.T) {

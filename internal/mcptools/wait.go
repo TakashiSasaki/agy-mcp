@@ -12,7 +12,7 @@ import (
 type waitInput struct {
 	IncludeResult *bool  `json:"include_result,omitempty" jsonschema:"include terminal result body (default true); false returns metadata without collecting the job; retrieve text with agy_get_result"`
 	JobID         string `json:"job_id" jsonschema:"job id to wait for, as returned by agy_run or agy_run_sync"`
-	Wait          string `json:"wait,omitempty" jsonschema:"maximum wait as a positive Go duration. Omitted or empty uses the effective ceiling (default 90s, see agy_info.max_inline_wait). Larger values clamp to the ceiling"`
+	Wait          string `json:"wait,omitempty" jsonschema:"maximum wait as a positive Go duration. Omitted or empty uses the effective ceiling (default 45s, see agy_info.max_inline_wait). Larger values clamp to the ceiling"`
 	WaitForCloud  bool   `json:"wait_for_cloud,omitempty" jsonschema:"also wait for the cloud receipt to settle (default false). A wait observes a refresh initiated separately by an operator"`
 }
 

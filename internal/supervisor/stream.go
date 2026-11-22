@@ -92,8 +92,11 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 				prog.StepIndex = su.StepIndex
 				prog.StepType = su.StepType
 				prog.StepState = su.State
-				if su.ToolName != "" {
-					prog.ToolName = su.ToolName
+				if tn := su.ToolNameOf(); tn != "" {
+					prog.ToolName = tn
+				}
+				if em := su.EffectiveModelOf(); em != "" {
+					prog.EffectiveModel = em
 				}
 				changed = true
 				// Append every delta rather than tracking which steps have already
@@ -129,6 +132,10 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 		case streamjson.EventResult:
 			if ev.Result != nil {
 				oc.result = ev.Result
+				if em := ev.Result.EffectiveModelOf(); em != "" {
+					prog.EffectiveModel = em
+				}
+				changed = true
 			}
 		}
 		if changed {
