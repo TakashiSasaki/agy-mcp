@@ -44,7 +44,7 @@ func progressHeartbeat() time.Duration {
 // MCP progress notifications when the client supplied a progress token.
 // Notifications are throttled to fire on step changes or a 10s heartbeat to avoid
 // overwhelming network transports while remaining responsive.
-func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manager, jobID string, deadline time.Time, includeResult *bool) (runSyncOutput, error) {
+func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manager, jobID string, deadline time.Time, includeResult *bool, waitForCloud bool) (runSyncOutput, error) {
 	token := req.Params.GetProgressToken()
 	lastNotified := time.Duration(-1)
 	lastStepType := ""
@@ -80,7 +80,11 @@ func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manage
 		})
 		ncancel()
 	}
-	st, terminal, err := mgr.WaitCloudJob(ctx, jobID, deadline, onTick)
+	wait := mgr.WaitTerminal
+	if waitForCloud {
+		wait = mgr.WaitCloudJob
+	}
+	st, terminal, err := wait(ctx, jobID, deadline, onTick)
 	if err != nil {
 		// Classify by error identity, not context state: ctx can already be
 		// Done() in the same poll tick as an unrelated Status() read failure,
@@ -123,7 +127,7 @@ func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manage
 		}
 		out.Note = fmt.Sprintf("wait cap reached; this is not a failure, the job is still running.%s Call agy_wait with this job_id to block until it finishes, or agy_status to check it now. Do not re-send the prompt.", detail)
 	} else if !terminal {
-		out.Note = "execution finished; cloud sync is still pending. Call agy_wait again with this job_id."
+		out.Note = "execution finished. Cloud confirmation is still pending and may require an explicit Remote Control refresh."
 	}
 	return out, nil
 }

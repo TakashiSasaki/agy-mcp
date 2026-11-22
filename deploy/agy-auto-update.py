@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Update the ordinary AGY and roll the verified executable to local MCP services."""
+"""Update the ordinary AGY, stage a snapshot, and apply it on request."""
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -20,6 +21,7 @@ STATE = Path(os.environ.get("AGY_MCP_STATE_DIR", HOME_DIR / ".local/state/agy-mc
 PROFILE = Path(os.environ.get("AGY_AUTO_PROFILE", HOME_DIR / ".gemini/antigravity-cli"))
 SYSTEMCTL = os.environ.get("AGY_AUTO_SYSTEMCTL", "systemctl")
 CURRENT = ROOT / "current"
+STAGED = ROOT / "staged"
 RELEASES = ROOT / "releases"
 ENV = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true", AGY_MCP_STATE_DIR=str(STATE))
 
@@ -90,11 +92,11 @@ def stage():
             shutil.rmtree(temp)
 
 
-def set_current(target):
-    temp = ROOT / (".current-" + str(os.getpid()))
+def set_release_link(path, target):
+    temp = ROOT / ("." + path.name + "-" + str(os.getpid()))
     try:
         temp.symlink_to(target)
-        os.replace(temp, CURRENT)
+        os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -104,30 +106,33 @@ def unit_pid(unit):
     return int(result.stdout.strip())
 
 
-def healthy(target):
+def worker_matches(target):
     try:
-        daemon_pid = unit_pid("antigravity-cli-daemon.service")
         worker_pid = unit_pid("agy-mcp-sync.service")
         worker = json.loads((PROFILE / ".agy-mcp-sync/worker.json").read_text())
-        if not (daemon_pid > 0 and worker_pid > 0 and
-                os.path.samefile(f"/proc/{daemon_pid}/exe", target / "agy") and
-                worker.get("pid") == worker_pid and
-                Path(worker.get("agy_path", "")) == target / "agy"):
-            return False
-        status = run([target / "agy", "remote-control", "status"], capture_output=True, text=True, timeout=10)
-        return "Daemon status: active" in status.stdout.splitlines()
-    except (OSError, ValueError, subprocess.SubprocessError, json.JSONDecodeError):
+        return worker_pid > 0 and worker.get("pid") == worker_pid and Path(worker.get("agy_path", "")) == target / "agy"
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
 
-def restart_services(target):
-    run([SYSTEMCTL, "--user", "restart", "antigravity-cli-daemon.service"], timeout=60)
-    run([SYSTEMCTL, "--user", "restart", "agy-mcp-sync.service"], timeout=70)
-    for _ in range(40):
-        if healthy(target):
+def healthy(target):
+    try:
+        daemon_pid = unit_pid("antigravity-cli-daemon.service")
+        if not (daemon_pid > 0 and os.path.samefile(f"/proc/{daemon_pid}/exe", target / "agy") and worker_matches(target)):
+            return False
+        status = run([target / "agy", "remote-control", "status"], capture_output=True, text=True, timeout=10)
+        return "Daemon status: active" in status.stdout.splitlines()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def restart_worker(target):
+    run([SYSTEMCTL, "--user", "restart", "agy-mcp-sync.service"], timeout=12)
+    for _ in range(20):
+        if worker_matches(target):
             return
-        time.sleep(0.5)
-    raise RuntimeError("daemon or sync worker did not load the target AGY")
+        time.sleep(0.25)
+    raise RuntimeError("sync worker did not load the target AGY")
 
 
 def clean_releases(keep):
@@ -138,75 +143,113 @@ def clean_releases(keep):
         shutil.rmtree(item)
 
 
-def switch(candidate):
+def validate_target(candidate):
     candidate = Path(candidate).resolve(strict=True)
     if candidate.parent != RELEASES.resolve(strict=True) or not re.fullmatch(r"[0-9a-f]{64}", candidate.name):
         raise RuntimeError("invalid staged AGY target")
     candidate_version = version(candidate / "agy")
     if tuple(map(int, candidate_version.split("."))) < (1, 5, 4):
         raise RuntimeError("AGY candidate is older than the cloud sync minimum")
+    return candidate, candidate_version
+
+
+def activate(candidate):
+    """Invoked by agy-mcp during the explicitly requested stop/start."""
+    candidate, _ = validate_target(candidate)
+    if unit_pid("antigravity-cli-daemon.service") != 0:
+        raise RuntimeError("AGY activation requires Remote Control to be stopped")
+    old = current_target()
+    set_release_link(CURRENT, candidate)
+    try:
+        restart_worker(candidate)
+    except Exception:
+        if old is not None and old != candidate:
+            set_release_link(CURRENT, old)
+            try:
+                restart_worker(old)
+            except Exception as rollback_error:
+                print(f"rollback recovery failed: {rollback_error}", file=sys.stderr)
+        raise
+
+
+def cutover(candidate):
+    subprocess.run([str(MCP), "sync-upgrade", "--", sys.executable,
+                    str(Path(__file__).resolve()), "activate", str(candidate)],
+                   check=True, timeout=120, env=ENV)
+    for _ in range(40):
+        if healthy(candidate):
+            return
+        time.sleep(0.5)
+    raise RuntimeError("Remote Control or sync worker did not load the target AGY")
+
+
+def switch(candidate):
+    candidate, candidate_version = validate_target(candidate)
     old = current_target()
     if old is not None and tuple(map(int, candidate_version.split("."))) < tuple(map(int, version(old / "agy").split("."))):
         raise RuntimeError("refusing to replace AGY with an older version")
     if old == candidate and healthy(candidate):
         return
     try:
-        if old != candidate:
-            set_current(candidate)
-        restart_services(candidate)
+        cutover(candidate)
     except Exception:
-        if old is not None and old != candidate:
-            set_current(old)
+        if old is not None and old != candidate and current_target() == candidate:
             try:
-                restart_services(old)
+                cutover(old)
             except Exception as rollback_error:
                 print(f"rollback recovery failed: {rollback_error}", file=sys.stderr)
         raise
     clean_releases({candidate, old})
-    print(f"AGY MCP now serving {version(candidate / 'agy')}", flush=True)
+    print(f"AGY MCP now serving {candidate_version}", flush=True)
 
 
-def update():
+@contextmanager
+def update_lock():
     STATE.mkdir(parents=True, exist_ok=True)
     ROOT.mkdir(parents=True, exist_ok=True)
     with (STATE / "auto-update.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("AGY update already running; retry on the next check")
-            return
+        except BlockingIOError as exc:
+            raise RuntimeError("another AGY check or cutover is in progress") from exc
+        yield
+
+
+def update():
+    with update_lock():
         run([SOURCE, "update"], timeout=300)
-        if source_matches_current() and healthy(current_target()):
-            print(f"AGY {version(SOURCE)} is current")
+        if source_matches_current():
+            print(f"AGY {version(SOURCE)} matches the managed snapshot")
             return
         candidate, found = stage()
-        if current_target() == candidate and healthy(candidate):
-            print(f"AGY {found} is current")
+        validate_target(candidate)
+        set_release_link(STAGED, candidate)
+        print(f"AGY {found} staged for explicit apply")
+
+
+def apply():
+    with update_lock():
+        if not STAGED.is_symlink():
+            print("No AGY update is staged")
             return
-        # The existing watchdog guard holds the profile admission lock and
-        # checks live jobs and interactive conversations before invoking us.
-        env = dict(ENV, AGY_MCP_AGY_PATH=str(CURRENT / "agy"))
-        subprocess.run([str(MCP), "sync-watchdog", "--", sys.executable, str(Path(__file__).resolve()), "switch", str(candidate)], check=True, timeout=180, env=env)
-        if current_target() != candidate:
-            print(f"AGY {found} staged; profile busy, retry on the next check")
-        elif not healthy(candidate):
-            raise RuntimeError("AGY rollout has not reached a healthy state")
-        else:
-            print(f"AGY MCP now serving {found}", flush=True)
+        switch(STAGED)
+        STAGED.unlink()
 
 
 def main():
     if sys.argv[1:] == []:
         update()
-    elif len(sys.argv) == 3 and sys.argv[1] == "switch":
-        switch(sys.argv[2])
+    elif sys.argv[1:] == ["apply"]:
+        apply()
+    elif len(sys.argv) == 3 and sys.argv[1] == "activate":
+        activate(sys.argv[2])
     else:
-        raise RuntimeError("usage: agy-auto-update.py [switch <staged-path>]")
+        raise RuntimeError("usage: agy-auto-update.py [apply]")
 
 
 if __name__ == "__main__":
     try:
         main()
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-        print(f"AGY automatic update failed: {exc}", file=sys.stderr)
+        print(f"AGY update failed: {exc}", file=sys.stderr)
         sys.exit(1)

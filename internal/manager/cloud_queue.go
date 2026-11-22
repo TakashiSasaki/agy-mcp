@@ -17,18 +17,18 @@ import (
 const (
 	cloudMaxAttempts     = 10
 	cloudMaxBackoffShift = 6
+	cloudManualRefresh   = "awaiting_manual_refresh"
 )
 
 type cloudJob struct {
 	meta    jobstore.Meta
 	dir     string
 	receipt jobstore.CloudSync
-	ended   time.Time
 }
 
 type cloudLocalConversation struct {
-	project, trajectoryProject string
-	revision                   jobstore.CloudRevision
+	title, project, trajectoryProject string
+	revision                          jobstore.CloudRevision
 }
 
 func (m *Manager) cloudLocalConversation(ctx context.Context, id string, cli, daemon daemonConversation, pinned jobstore.CloudRevision) (cloudLocalConversation, error) {
@@ -43,8 +43,8 @@ func (m *Manager) cloudLocalConversation(ctx context.Context, id string, cli, da
 	defer func() { _ = db.Close() }()
 	var modified sql.NullString
 	var summarySteps int
-	err = db.QueryRowContext(ctx, `SELECT COALESCE(project_id, ''), step_count, last_modified_time
-		FROM conversation_summaries WHERE conversation_id = ?`, id).Scan(&local.project, &summarySteps, &modified)
+	err = db.QueryRowContext(ctx, `SELECT COALESCE(title, ''), COALESCE(project_id, ''), step_count, last_modified_time
+		FROM conversation_summaries WHERE conversation_id = ?`, id).Scan(&local.title, &local.project, &summarySteps, &modified)
 	if err != nil {
 		return local, err
 	}
@@ -105,15 +105,47 @@ func (m *Manager) cloudLocalConversation(ctx context.Context, id string, cli, da
 }
 
 func (m *Manager) cloudContinuation(ctx context.Context, id string, intent *jobstore.CloudIntent) error {
-	busy, err := m.cloudConversationPending(id)
+	busy, err := m.conversationLive(id)
 	if err != nil {
 		return refusedStart("cloud_sync_unavailable", "check_configuration", true, err)
 	}
 	if busy {
-		return refusedStart("conversation_busy", "wait_for_conversation", true, fmt.Errorf("conversation %s has a job awaiting cloud sync", id))
+		return refusedStart("conversation_busy", "wait_for_conversation", true, fmt.Errorf("conversation %s has a running job", id))
 	}
 	cli, _ := readConversationSummaries(filepath.Join(filepath.Dir(m.conversationsDBPath), cliSummariesFile))
 	daemon, _ := readDaemonConversations(m.conversationsDBPath)
+	// A continuation can arrive before the worker observes an exit. Capture that
+	// job's revision and project now, while admission still owns the profile
+	// lock. The new turn can then advance the trajectory independently.
+	jobs, _, err := m.cloudJobs()
+	if err != nil {
+		return refusedStart("cloud_sync_unavailable", "check_configuration", true, err)
+	}
+	for i := range jobs {
+		job := &jobs[i]
+		if job.staged() {
+			continue
+		}
+		conversationID, err := m.cloudJobConversation(*job)
+		if err != nil {
+			return refusedStart("cloud_conversation_unavailable", "inspect_conversation", true, err)
+		}
+		if conversationID != id {
+			continue
+		}
+		if job.meta.Cloud.ProjectID != intent.ProjectID {
+			return refusedStart("cloud_project_mismatch", "change_request", false,
+				fmt.Errorf("conversation %s has a job for cloud project %s", id, job.meta.Cloud.ProjectID))
+		}
+		ready, err := m.stageCloudJob(ctx, job, cli, daemon)
+		if err != nil {
+			return refusedStart("cloud_conversation_unavailable", "inspect_conversation", true, err)
+		}
+		if !ready {
+			return refusedStart("cloud_conversation_unavailable", "inspect_conversation", true,
+				fmt.Errorf("conversation %s is still awaiting local persistence", id))
+		}
+	}
 	local, err := m.cloudLocalConversation(ctx, id, cli[id], daemon[id], jobstore.CloudRevision{})
 	if err != nil {
 		return refusedStart("cloud_conversation_unavailable", "inspect_conversation", true, err)
@@ -123,6 +155,20 @@ func (m *Manager) cloudContinuation(ctx context.Context, id string, intent *jobs
 	}
 	intent.Baseline = local.revision
 	return nil
+}
+
+func (m *Manager) cloudJobConversation(job cloudJob) (string, error) {
+	if job.receipt.ConversationID != "" {
+		return job.receipt.ConversationID, nil
+	}
+	if progress, ok := jobstore.ReadProgressDir(job.dir); ok && progress.ConversationID != "" {
+		return progress.ConversationID, nil
+	}
+	if job.meta.ConversationID != "" {
+		return job.meta.ConversationID, nil
+	}
+	status, err := m.Status(job.meta.ID)
+	return status.ConversationID, err
 }
 
 func (m *Manager) checkCloudProjectMove(local cloudLocalConversation, want string) error {
@@ -190,7 +236,7 @@ func (m *Manager) cloudJobs() (jobs []cloudJob, active bool, err error) {
 		if err != nil {
 			return nil, false, fmt.Errorf("read job %s before daemon maintenance: %w", id, err)
 		}
-		if m.processAlive(meta) {
+		if _, terminal := m.store.ExitCode(id); !terminal && m.processAlive(meta) {
 			active = true
 			continue
 		}
@@ -202,10 +248,8 @@ func (m *Manager) cloudJobs() (jobs []cloudJob, active bool, err error) {
 			return nil, false, err
 		}
 		receipt, _ := jobstore.ReadCloudSync(dir)
-		if !receipt.Settled() && !receipt.RetryAt.After(m.now()) {
-			_, exitMarker := m.store.ExitCode(id)
-			ended, _ := m.retentionStart(meta, exitMarker, true)
-			jobs = append(jobs, cloudJob{meta: meta, dir: dir, receipt: receipt, ended: ended})
+		if !receipt.Settled() {
+			jobs = append(jobs, cloudJob{meta: meta, dir: dir, receipt: receipt})
 		}
 	}
 	return jobs, active, nil
@@ -255,12 +299,17 @@ func (j cloudJob) target() daemonConversation {
 	}
 }
 
+func (j cloudJob) staged() bool {
+	return adoptionConversationID.MatchString(j.receipt.ConversationID) &&
+		j.receipt.Title != "" && !j.receipt.Revision.Modified.IsZero()
+}
+
 func cloudMatches(entry, target daemonConversation) bool {
 	return !target.revision.modified.IsZero() && entry.revision.steps >= target.revision.steps && entry.matches(target)
 }
 
-// stageCloudJob persists the job's exact target before a daemon shutdown can
-// replay an older local summary. Only a durable receipt enters a batch.
+// stageCloudJob captures a job's local revision before another turn can advance
+// it. Reconciliation leaves a staged receipt's revision and title intact.
 func (m *Manager) stageCloudJob(ctx context.Context, j *cloudJob, cli, daemon map[string]daemonConversation) (bool, error) {
 	now := m.now()
 	status, err := m.Status(j.meta.ID)
@@ -280,6 +329,10 @@ func (m *Manager) stageCloudJob(ctx context.Context, j *cloudJob, cli, daemon ma
 		return false, j.write(jobstore.CloudFailed, "conversation_id_mismatch", now)
 	}
 	j.receipt.ConversationID = id
+	live, err := m.conversationLive(id)
+	if err != nil || live {
+		return false, err
+	}
 	local, err := m.cloudLocalConversation(ctx, id, cli[id], daemon[id], j.receipt.Revision)
 	if err != nil {
 		return false, j.unavailable(now, "conversation_revision_unavailable", err)
@@ -298,9 +351,13 @@ func (m *Manager) stageCloudJob(ctx context.Context, j *cloudJob, cli, daemon ma
 	}
 	res, err := m.persistAdoption(ctx, m.conversationsDBPath,
 		AdoptConversationInput{ConversationID: id, Project: j.meta.Cloud.ProjectID, Title: title})
+	if errors.Is(err, errConversationActive) {
+		return false, nil
+	}
 	if err != nil {
 		return false, j.unavailable(now, "local_adoption_unavailable", err)
 	}
 	j.receipt.Title, j.receipt.Revision = res.Title, local.revision
-	return true, j.write(jobstore.CloudPending, "awaiting_daemon_revision", now)
+	j.receipt.Attempts = 0
+	return true, j.write(jobstore.CloudPending, cloudManualRefresh, now)
 }

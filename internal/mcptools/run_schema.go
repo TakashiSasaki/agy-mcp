@@ -27,7 +27,7 @@ Continuation and retries: conversation_id resumes a specific thread while cwd st
 
 const inlineWaitGuide = `
 
-wait is a positive Go duration such as 30s or 1m. Omitted or empty uses the effective inline ceiling (built-in 90s, configurable with AGY_MCP_SYNC_WAIT_CAP; see agy_info.max_inline_wait). Larger values clamp to that ceiling. The deadline bounds this call's wait for execution and cloud sync. Follow either pending phase with agy_wait or agy_status on the same job_id.`
+wait is a positive Go duration such as 30s or 1m. Omitted or empty uses the effective inline ceiling (built-in 90s, configurable with AGY_MCP_SYNC_WAIT_CAP; see agy_info.max_inline_wait). Larger values clamp to that ceiling. The deadline bounds execution and, with wait_for_cloud true, cloud confirmation. Follow the same job_id with agy_wait or agy_status.`
 
 // runInputSchema augments inferred descriptions with machine-readable choices
 // and examples. Empty enum values preserve the existing "use the default"
@@ -73,6 +73,8 @@ func runInputSchema[In any]() *jsonschema.Schema {
 	}
 	if wait := schema.Properties["wait"]; wait != nil {
 		wait.Examples = []any{"30s", "1m"}
+		schema.Properties["wait_for_cloud"].Default = json.RawMessage(`false`)
+		schema.Properties["wait_for_cloud"].Examples = []any{false, true}
 	}
 	if include := schema.Properties["include_result"]; include != nil {
 		include.Examples = []any{false, true}

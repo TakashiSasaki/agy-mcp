@@ -23,6 +23,8 @@ import (
 
 var adoptionConversationID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
+var errConversationActive = errors.New("conversation is busy. Wait for it to become idle before adopting")
+
 // AdoptConversation persists the project and title for the same conversation
 // ID, then separately observes the Remote Control daemon's summary.
 func (m *Manager) AdoptConversation(ctx context.Context, in AdoptConversationInput) (*AdoptConversationResult, error) {
@@ -44,7 +46,7 @@ func (m *Manager) AdoptConversation(ctx context.Context, in AdoptConversationInp
 			return nil, err
 		}
 		if pending {
-			return nil, errors.New("conversation has a job awaiting automatic cloud sync")
+			return nil, errors.New("conversation has a job awaiting cloud sync. Use agy_restart_sync_daemon to refresh pending jobs")
 		}
 	}
 	if m.xlock != nil {
@@ -76,7 +78,7 @@ func (m *Manager) AdoptConversation(ctx context.Context, in AdoptConversationInp
 	if err != nil {
 		return nil, err
 	}
-	m.refreshAdoption(ctx, dbPath, in, res)
+	m.refreshAdoption(ctx, dbPath, in, res, managed)
 	return res, nil
 }
 
@@ -109,7 +111,7 @@ func (m *Manager) persistAdoption(ctx context.Context, dbPath string, in AdoptCo
 		return nil, err
 	}
 	if record.active {
-		return nil, errors.New("conversation is busy. Wait for it to become idle before adopting")
+		return nil, errConversationActive
 	}
 	project, err := m.resolveProjectTarget(in.Project, record.project)
 	if err != nil {
@@ -393,7 +395,7 @@ func (m *Manager) resolveProjectTarget(query, current string) (*ProjectInfo, err
 	return best, nil
 }
 
-func (m *Manager) refreshAdoption(ctx context.Context, dbPath string, in AdoptConversationInput, res *AdoptConversationResult) {
+func (m *Manager) refreshAdoption(ctx context.Context, dbPath string, in AdoptConversationInput, res *AdoptConversationResult, managed bool) {
 	summaries, _ := readDaemonConversations(dbPath)
 	cliCachePath := filepath.Join(filepath.Dir(dbPath), cliSummariesFile)
 	cliSummaries, cliErr := readConversationSummaries(cliCachePath)
@@ -443,9 +445,14 @@ func (m *Manager) refreshAdoption(ctx context.Context, dbPath string, in AdoptCo
 		}
 		return nil
 	}
-	restarted, reason, activeCount, err := m.restartSyncDaemon(ctx, in.ForceRestart, prepare)
-	res.DaemonRestarted, res.DaemonRestartReason, res.ActiveSessionsCount = restarted, reason, activeCount
-	if err != nil || !restarted {
+	restart, err := m.restartPendingCloudJobs(ctx, in.ForceRestart, managed, prepare)
+	if restart != nil {
+		res.DaemonRestarted, res.DaemonRestartReason, res.ActiveSessionsCount = restart.DaemonRestarted, restart.DaemonRestartReason, restart.ActiveSessionsCount
+	}
+	if err != nil {
+		res.DaemonRestartReason = err.Error()
+	}
+	if err != nil || !res.DaemonRestarted {
 		return
 	}
 	res.CloudSyncState = waitForDaemonConversation(ctx, dbPath, in.ConversationID, target)

@@ -1,5 +1,5 @@
 [Unit]
-Description=Update AGY and safely roll it out to agy-mcp
+Description=Check for AGY updates and stage an executable for manual rollout
 After=network-online.target agy-mcp-sync.service
 Wants=network-online.target
 

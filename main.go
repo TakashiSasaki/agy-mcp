@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 
 // EX_CONFIG: deploy/agy-mcp-sync.service does not restart on this status.
 const syncWorkerConfigExit = 78
+const syncWatchdogCommand = "sync-watchdog"
 
 func main() {
 	// stdout is reserved for the JSON-RPC stream in stdio mode. Force the
@@ -62,15 +64,18 @@ func main() {
 		os.Exit(doctorMain(os.Args[2:], os.Stdout, os.Stderr))
 	}
 
-	if len(os.Args) >= 2 && (os.Args[1] == "sync-worker" || os.Args[1] == "sync-watchdog") {
-		if err := runSyncService(os.Args[1:]); err != nil {
-			log.Print(err)
-			if errors.Is(err, manager.ErrCloudAGYVersion) {
-				os.Exit(syncWorkerConfigExit)
+	if len(os.Args) >= 2 {
+		switch os.Args[1] {
+		case "sync-worker", syncWatchdogCommand, "sync-refresh", "sync-upgrade":
+			if err := runSyncService(os.Args[1:]); err != nil {
+				log.Print(err)
+				if errors.Is(err, manager.ErrCloudAGYVersion) {
+					os.Exit(syncWorkerConfigExit)
+				}
+				os.Exit(1)
 			}
-			os.Exit(1)
+			return
 		}
-		return
 	}
 
 	if len(os.Args) >= 2 && (os.Args[1] == "version" || os.Args[1] == "--version" || os.Args[1] == "-version") {
@@ -85,9 +90,9 @@ func main() {
 }
 
 func runSyncService(args []string) error {
-	worker := args[0] == "sync-worker"
-	if (worker && len(args) != 1) || (!worker && (len(args) < 3 || args[1] != "--")) {
-		return errors.New("usage: agy-mcp sync-worker or agy-mcp sync-watchdog -- <command> [args...]")
+	withCommand := args[0] == syncWatchdogCommand || args[0] == "sync-upgrade"
+	if (!withCommand && len(args) != 1) || (withCommand && (len(args) < 3 || args[1] != "--")) {
+		return fmt.Errorf("invalid arguments for agy-mcp %s", args[0])
 	}
 	cfg, err := config.Resolve()
 	if err != nil {
@@ -96,11 +101,30 @@ func runSyncService(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	mgr := manager.New(cfg)
-	if worker {
+	switch args[0] {
+	case "sync-worker":
 		log.Printf("%s starting cloud sync worker", mcptools.ServerVersion())
 		return mgr.RunCloudSyncWorker(ctx)
+	case syncWatchdogCommand:
+		return mgr.GuardCloudWatchdog(ctx, args[2:])
+	case "sync-refresh":
+		return printSyncRefresh(mgr.RestartSyncDaemon(ctx, false))
+	default:
+		return printSyncRefresh(mgr.ApplyAGYUpdate(ctx, args[2:]))
 	}
-	return mgr.GuardCloudWatchdog(ctx, args[2:])
+}
+
+func printSyncRefresh(res *manager.DaemonRestartResult, err error) error {
+	if err != nil {
+		return err
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(res); err != nil {
+		return err
+	}
+	if !res.DaemonRestarted {
+		return fmt.Errorf("refresh skipped: %s", res.DaemonRestartReason)
+	}
+	return nil
 }
 
 // serve resolves configuration, runs startup garbage collection, and serves the

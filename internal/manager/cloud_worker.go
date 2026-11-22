@@ -13,20 +13,7 @@ import (
 	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
 )
 
-const (
-	cloudPollInterval = 2 * time.Second
-	cloudDrainAfter   = 60 * time.Second
-	cloudCooldown     = 15 * time.Second
-)
-
-func canDrainCloudJob(j cloudJob, now time.Time) bool {
-	// Retrying jobs wait opportunistically for natural idleness instead of
-	// holding the profile admission lock and blocking new work from other agents.
-	if j.receipt.State == jobstore.CloudUnavailable || j.receipt.Attempts > 0 {
-		return false
-	}
-	return !j.ended.IsZero() && now.Sub(j.ended) >= cloudDrainAfter
-}
+const cloudPollInterval = 2 * time.Second
 
 // RunCloudSyncWorker reconciles the shared job store independently of MCP
 // connections. The profile lease allows one worker even if another job store
@@ -51,7 +38,7 @@ func (m *Manager) RunCloudSyncWorker(ctx context.Context) error {
 	}
 	defer func() { _ = lease.Close() }()
 	check, cancel := context.WithTimeout(ctx, 5*time.Second)
-	state, err := probeCmd(check, "systemctl", "--user", "show", "-p", "LoadState", "--value", remoteControlService).Output()
+	state, err := remoteControlCommand(check, "show", "-p", "LoadState", "--value", remoteControlService).Output()
 	cancel()
 	if err != nil || strings.TrimSpace(string(state)) != "loaded" {
 		return fmt.Errorf("cloud sync requires the loaded %s user unit", remoteControlService)
@@ -77,40 +64,19 @@ func (m *Manager) RunCloudSyncWorker(ctx context.Context) error {
 
 	ticker := time.NewTicker(cloudPollInterval)
 	defer ticker.Stop()
-	var gate *os.File
-	draining := false
-	defer func() {
-		if gate != nil {
-			_ = gate.Close()
-		}
-	}()
 	for ctx.Err() == nil {
 		if err := identity.checkAGY(identity.AGYPath); err != nil {
 			return err
 		}
-		if gate == nil {
-			gate, err = m.tryCloudLock(cloudGateName)
-			if err != nil {
-				return err
-			}
+		gate, err := m.tryCloudLock(cloudGateName)
+		if err != nil {
+			return err
 		}
 		if gate != nil {
-			drain, err := m.cloudRound(ctx)
+			err := m.cloudRound(ctx)
+			_ = gate.Close()
 			if err != nil && ctx.Err() == nil {
 				log.Printf("cloud sync worker: %v", err)
-			}
-			if drain && err == nil {
-				if !draining {
-					draining = true
-					log.Print("cloud sync worker holding admission lock to drain pending cloud sync")
-				}
-			} else {
-				if draining {
-					draining = false
-					log.Print("cloud sync worker released admission drain lock")
-				}
-				_ = gate.Close()
-				gate = nil
 			}
 		}
 		select {
@@ -127,87 +93,77 @@ func (m *Manager) startCloudDaemon(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	return probeCmd(ctx, "systemctl", "--user", "start", remoteControlService).Run()
+	return remoteControlCommand(ctx, "start", remoteControlService).Run()
 }
 
-func (m *Manager) cloudRound(ctx context.Context) (drain bool, err error) {
+func (m *Manager) cloudRound(ctx context.Context) error {
 	journal, err := m.cloudJournal()
 	if err != nil {
-		return false, err
+		return err
 	}
 	if journal.NeedsStart {
 		if err := m.startCloudDaemon(ctx); err != nil {
-			return false, fmt.Errorf("recover Remote Control after incomplete maintenance: %w", err)
+			return fmt.Errorf("recover Remote Control after incomplete maintenance: %w", err)
 		}
 		log.Print("cloud sync recovered Remote Control after incomplete maintenance")
-		return false, m.writeCloudJSON(cloudJournalFile, cloudMaintenance{LastRestart: m.now().UTC()})
+		return m.writeCloudJSON(cloudJournalFile, cloudMaintenance{LastRestart: m.now().UTC()})
 	}
 
-	jobs, active, err := m.cloudJobs()
+	jobs, _, err := m.cloudJobs()
 	if err != nil || len(jobs) == 0 {
-		return false, err
+		return err
 	}
-	if active {
-		for i := range jobs {
-			if canDrainCloudJob(jobs[i], m.now()) {
-				return true, nil
-			}
-		}
-		return false, nil
-	}
-	// The profile admission lock remains held from this check through restart.
-	// SQLite covers AGY activity outside the managed supervisors.
-	idleCheck, cancel := context.WithTimeout(ctx, 3*time.Second)
-	activeConversations, err := countActiveConversations(idleCheck, m.conversationsDBPath)
-	cancel()
-	if err != nil || activeConversations != 0 {
-		return false, err
-	}
+	_, err = m.reconcileCloudJobs(ctx, jobs, false)
+	return err
+}
 
+func (m *Manager) readCloudSnapshots() (cli, daemon map[string]daemonConversation, err error) {
 	snapshotDir := filepath.Dir(m.conversationsDBPath)
 	cli, cliErr := readConversationSummaries(filepath.Join(snapshotDir, cliSummariesFile))
 	daemon, daemonErr := readDaemonConversations(m.conversationsDBPath)
-	if err := errors.Join(summaryReadError(cliErr), summaryReadError(daemonErr)); err != nil {
-		for i := range jobs {
-			if writeErr := jobs[i].unavailable(m.now(), "summary_snapshot_unavailable", err); writeErr != nil {
-				return false, writeErr
-			}
-		}
-		return false, nil
+	return cli, daemon, errors.Join(summaryReadError(cliErr), summaryReadError(daemonErr))
+}
+
+// The background worker stages local metadata and confirms observations. With
+// an explicit refresh, process retries once and require readable snapshots
+// before preparing to stop the daemon.
+func (m *Manager) reconcileCloudJobs(ctx context.Context, jobs []cloudJob, explicit bool) ([]cloudJob, error) {
+	cli, daemon, snapshotErr := m.readCloudSnapshots()
+	if explicit && snapshotErr != nil {
+		return nil, fmt.Errorf("read Remote Control summary snapshots: %w", snapshotErr)
 	}
 
 	batch := make([]cloudJob, 0, len(jobs))
 	for i := range jobs {
 		job := &jobs[i]
-		stage, cancel := context.WithTimeout(ctx, 5*time.Second)
-		ready, err := m.stageCloudJob(stage, job, cli, daemon)
-		cancel()
-		if err != nil {
-			return false, err
+		if !job.staged() {
+			if !explicit && job.receipt.RetryAt.After(m.now()) {
+				continue
+			}
+			stage, cancel := context.WithTimeout(ctx, 5*time.Second)
+			ready, err := m.stageCloudJob(stage, job, cli, daemon)
+			cancel()
+			if err != nil {
+				return nil, err
+			}
+			if !ready {
+				continue
+			}
 		}
-		if !ready {
+		if snapshotErr == nil && cloudSnapshotsMatch(job.receipt.ConversationID, job.target(), cli, daemon) {
+			if err := m.confirmCloudJob(job); err != nil {
+				return nil, err
+			}
 			continue
 		}
-		if cloudSnapshotsMatch(*job, cli, daemon) {
-			if err := m.confirmCloudJob(job); err != nil {
-				return false, err
+		if job.receipt.State != jobstore.CloudPending || job.receipt.Reason != cloudManualRefresh {
+			if err := job.write(jobstore.CloudPending, cloudManualRefresh, m.now()); err != nil {
+				return nil, err
 			}
-		} else {
-			batch = append(batch, *job)
 		}
+		batch = append(batch, *job)
 	}
-	if len(batch) == 0 || m.now().Sub(journal.LastRestart) < cloudCooldown {
-		return false, nil
-	}
-	// Check again immediately before stopping, after the potentially slow
-	// SQLite and snapshot preparation. Never force an automatic restart.
-	idleCheck, cancel = context.WithTimeout(ctx, 3*time.Second)
-	activeConversations, err = countActiveConversations(idleCheck, m.conversationsDBPath)
-	cancel()
-	if err != nil || activeConversations != 0 {
-		return false, err
-	}
-	return false, m.refreshCloudBatch(ctx, batch, journal)
+	return batch, nil
 }
 
 func summaryReadError(err error) error {
@@ -217,8 +173,7 @@ func summaryReadError(err error) error {
 	return err
 }
 
-func cloudSnapshotsMatch(job cloudJob, cli, daemon map[string]daemonConversation) bool {
-	id, target := job.receipt.ConversationID, job.target()
+func cloudSnapshotsMatch(id string, target daemonConversation, cli, daemon map[string]daemonConversation) bool {
 	cached, exists := cli[id]
 	return cloudMatches(daemon[id], target) && (!exists || cloudMatches(cached, target))
 }
@@ -232,47 +187,53 @@ func (m *Manager) confirmCloudJob(job *cloudJob) error {
 	return nil
 }
 
-func (m *Manager) refreshCloudBatch(ctx context.Context, batch []cloudJob, journal cloudMaintenance) error {
-	journal.NeedsStart = true
-	if err := m.writeCloudJSON(cloudJournalFile, journal); err != nil {
-		return err
-	}
-	restart := m.restartDaemonCmd
-	if restart == nil {
-		restart = restartRemoteControlDaemon
-	}
-	refresh, cancel := context.WithTimeout(ctx, 30*time.Second)
-	started, err := restart(refresh, func(prepare context.Context) error {
-		return m.prepareCloudBatch(prepare, batch)
-	})
-	cancel()
-	if started {
-		if writeErr := m.writeCloudJSON(cloudJournalFile, cloudMaintenance{LastRestart: m.now().UTC()}); writeErr != nil {
-			return errors.Join(err, writeErr)
-		}
-		log.Printf("cloud sync restarted Remote Control for %d conversation(s)", len(batch))
-	}
-	if err != nil || !started {
-		for i := range batch {
-			if writeErr := batch[i].unavailable(m.now(), "daemon_refresh_unavailable", err); writeErr != nil {
-				return errors.Join(err, writeErr)
-			}
-		}
-		return err
-	}
-	return m.verifyCloudBatch(ctx, batch)
-}
-
-func (m *Manager) prepareCloudBatch(ctx context.Context, batch []cloudJob) error {
-	targets := make(map[string]daemonConversation, len(batch))
+// cloudRefreshTargets pins the newest locally persisted revision per ID. A
+// later turn may change the title and cover several jobs in the same refresh.
+func (m *Manager) cloudRefreshTargets(ctx context.Context, batch []cloudJob) (map[string]daemonConversation, error) {
+	targets := make(map[string]daemonConversation)
 	for i := range batch {
 		job := &batch[i]
 		id, target := job.receipt.ConversationID, job.target()
+		prior, ok := targets[id]
+		if ok && prior.project != target.project {
+			return nil, fmt.Errorf("pending jobs disagree about the cloud project for conversation %s", id)
+		}
+		if !ok || target.revision.steps > prior.revision.steps ||
+			(target.revision.steps == prior.revision.steps && !target.revision.modified.Before(prior.revision.modified)) {
+			targets[id] = target
+		}
+	}
+	cli, daemon, err := m.readCloudSnapshots()
+	if err != nil {
+		return nil, err
+	}
+	for id, target := range targets {
+		pinned := jobstore.CloudRevision{Modified: target.revision.modified, Steps: target.revision.steps}
+		local, err := m.cloudLocalConversation(ctx, id, cli[id], daemon[id], pinned)
+		if err != nil {
+			return nil, fmt.Errorf("inspect latest local revision of %s: %w", id, err)
+		}
+		if err := m.checkCloudProjectMove(local, target.project); err != nil {
+			return nil, err
+		}
+		if local.title != "" && (local.revision.Steps > pinned.Steps || local.revision.Modified.After(pinned.Modified)) {
+			target.title = local.title
+		}
+		target.revision = conversationRevision{modified: local.revision.Modified, steps: local.revision.Steps}
+		targets[id] = target
+	}
+	return targets, nil
+}
+
+func (m *Manager) prepareCloudBatch(ctx context.Context, targets map[string]daemonConversation) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	for id, target := range targets {
 		if _, err := m.persistAdoption(ctx, m.conversationsDBPath,
 			AdoptConversationInput{ConversationID: id, Project: target.project, Title: target.title}); err != nil {
 			return err
 		}
-		targets[id] = target
 	}
 	// The daemon and all MCP-launched AGY writers are stopped. Preserve all
 	// unrelated entries and keep the summary file identity checks.
@@ -288,22 +249,27 @@ func (m *Manager) prepareCloudBatch(ctx context.Context, batch []cloudJob) error
 	return nil
 }
 
-func (m *Manager) verifyCloudBatch(ctx context.Context, batch []cloudJob) error {
+func (m *Manager) verifyCloudBatch(ctx context.Context, batch []cloudJob, targets map[string]daemonConversation) (confirmed int, err error) {
+	if len(batch) == 0 {
+		return 0, nil
+	}
 	wait, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for len(batch) != 0 {
-		daemon, daemonErr := readDaemonConversations(m.conversationsDBPath)
-		cli, cliErr := readConversationSummaries(filepath.Join(filepath.Dir(m.conversationsDBPath), cliSummariesFile))
-		if daemonErr == nil && summaryReadError(cliErr) == nil {
+		cli, daemon, snapshotErr := m.readCloudSnapshots()
+		if snapshotErr == nil {
 			pending := batch[:0]
 			for i := range batch {
 				job := &batch[i]
-				if cloudSnapshotsMatch(*job, cli, daemon) {
+				id := job.receipt.ConversationID
+				if cloudSnapshotsMatch(id, targets[id], cli, daemon) &&
+					cloudMatches(daemon[id], daemonConversation{project: job.target().project, title: targets[id].title, revision: job.target().revision}) {
 					if err := m.confirmCloudJob(job); err != nil {
-						return err
+						return confirmed, err
 					}
+					confirmed++
 				} else {
 					pending = append(pending, *job)
 				}
@@ -311,20 +277,15 @@ func (m *Manager) verifyCloudBatch(ctx context.Context, batch []cloudJob) error 
 			batch = pending
 		}
 		if len(batch) == 0 {
-			return nil
+			return confirmed, nil
 		}
 		select {
 		case <-wait.Done():
-			for i := range batch {
-				if err := batch[i].unavailable(m.now(), "daemon_revision_unavailable", wait.Err()); err != nil {
-					return err
-				}
-			}
-			return nil
+			return confirmed, ctx.Err()
 		case <-ticker.C:
 		}
 	}
-	return nil
+	return confirmed, nil
 }
 
 // GuardCloudWatchdog runs the existing host watchdog only while the profile

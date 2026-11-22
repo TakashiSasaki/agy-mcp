@@ -51,7 +51,8 @@ func maxSyncWait() time.Duration {
 type runSyncInput struct {
 	IncludeResult *bool `json:"include_result,omitempty" jsonschema:"include terminal result body (default true); false returns metadata without collecting the job; retrieve text with agy_get_result"`
 	runInput
-	Wait string `json:"wait,omitempty" jsonschema:"maximum time this call waits for execution and cloud sync, as a positive Go duration such as 30s or 1m. Omitted or empty uses the effective ceiling (default 90s, see agy_info.max_inline_wait). Larger values clamp to the ceiling. If either phase outlives this call, use agy_wait or agy_status with the returned job_id"`
+	Wait         string `json:"wait,omitempty" jsonschema:"maximum wait as a positive Go duration such as 30s or 1m. Omitted or empty uses the effective ceiling (default 90s, see agy_info.max_inline_wait). Larger values clamp to the ceiling"`
+	WaitForCloud bool   `json:"wait_for_cloud,omitempty" jsonschema:"also wait for the cloud receipt to settle (default false). A wait observes a refresh initiated separately by an operator"`
 }
 
 type runSyncOutput struct {
@@ -67,12 +68,12 @@ func registerRunSync(s *toolServer, mgr *manager.Manager, start func(manager.Sta
 		Name:        toolAgyRunSync,
 		Title:       "Delegate to agy (wait inline)",
 		Annotations: annDelegate,
-		Description: "Delegate a prompt to an agy model and wait for execution and cloud conversation sync (bounded by wait). " +
+		Description: "Delegate a prompt to an agy model and wait for execution (bounded by wait). Pass wait_for_cloud true to also wait for the cloud receipt. " +
 			"Use when the answer is needed before your next step AND the task is bounded enough to finish within the wait: " +
 			"a focused peer review, a second opinion, a rubber-duck question. " +
 			"For open-ended work that routinely runs past the wait cap (web research, a whole-codebase review), " +
-			"and for parallel work, prefer agy_run. Both run tools schedule cloud sync after execution. " +
-			"If execution or cloud sync outlives the wait, use agy_wait or agy_status with the returned job_id. " +
+			"and for parallel work, prefer agy_run. Both run tools persist the conversation locally and report cloud sync separately. " +
+			"If execution outlives the wait, use agy_wait or agy_status with the returned job_id. " +
 			"If a transport failure could make job creation ambiguous, supply idempotency_key and reuse it on the retry. " +
 			"Streams progress notifications while waiting when the client asks for them. include_result false omits terminal text and leaves it uncollected for agy_get_result. " +
 			"The delegated agent runs with permission checks disabled: it can edit files under cwd and under any " +
@@ -91,7 +92,7 @@ func registerRunSync(s *toolServer, mgr *manager.Manager, start func(manager.Sta
 		if err != nil {
 			return nil, runSyncOutput{}, err
 		}
-		out, err := awaitJob(ctx, req, mgr, job.ID, time.Now().Add(wait), in.IncludeResult)
+		out, err := awaitJob(ctx, req, mgr, job.ID, time.Now().Add(wait), in.IncludeResult, in.WaitForCloud)
 		if err != nil {
 			return nil, runSyncOutput{}, &manager.StartError{Code: "wait_interrupted", NextAction: "inspect_job", JobID: job.ID, JobStarted: new(true), Err: err}
 		}

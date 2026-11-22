@@ -43,20 +43,13 @@ type adoptConversationInput struct {
 	Project        string `json:"project,omitempty" jsonschema:"target project ID, name, or directory path. Required if the conversation has no current cloud project"`
 	Title          string `json:"title,omitempty" jsonschema:"optional title to assign; if omitted, retains existing non-empty title or derives from user prompt preview"`
 	RestartDaemon  *bool  `json:"restart_daemon,omitempty" jsonschema:"whether to attempt a graceful restart of antigravity-cli-daemon if idle (default: false)"`
-	ForceRestart   bool   `json:"force_restart,omitempty" jsonschema:"if true, bypasses the idle check and forces daemon restart (dangerous, defaults to false)"`
+	ForceRestart   bool   `json:"force_restart,omitempty" jsonschema:"skip the restart cooldown. Bypasses the active-session check only on unmanaged profiles (default false)"`
 }
 
 type adoptConversationOutput = manager.AdoptConversationResult
 
 type restartSyncDaemonInput struct {
-	Force bool `json:"force,omitempty" jsonschema:"optional, if true, bypasses the idle check and forces daemon restart (dangerous, defaults to false)"`
-}
-
-type restartSyncDaemonOutput struct {
-	Success             bool   `json:"success" jsonschema:"true if restart completed or was cleanly skipped due to active sessions"`
-	DaemonRestarted     bool   `json:"daemon_restarted" jsonschema:"true if antigravity-cli-daemon was restarted"`
-	DaemonRestartReason string `json:"daemon_restart_reason" jsonschema:"explanation of restart outcome"`
-	ActiveSessionsCount int    `json:"active_sessions_count" jsonschema:"number of currently active sessions detected"`
+	Force bool `json:"force,omitempty" jsonschema:"skip the restart cooldown. Bypasses the active-session check only on unmanaged profiles (default false)"`
 }
 
 var annAdopt = &mcp.ToolAnnotations{
@@ -121,7 +114,7 @@ func registerConversations(s *toolServer, mgr *manager.Manager) {
 		Name:        toolAgyAdoptConversation,
 		Title:       "Adopt conversation into cloud project",
 		Annotations: annAdopt,
-		Description: "Manually move or refresh an existing idle Antigravity conversation in a registered cloud project while retaining its conversation ID and history. For jobs submitted through agy_run or agy_run_sync, follow automatic cloud sync with agy_wait or agy_status on the job_id. Pass restart_daemon:true to request an idle-checked Remote Control daemon refresh and wait for its summary to confirm the project, title, and latest observed local revision. Repeat the adoption after a later local turn to refresh that revision. Inspect cloud_sync_state separately from local adoption success. already_converted describes the local binding and title at this call. Use agy_restart_sync_daemon for a standalone refresh, agy_get_conversation to verify sync status, agy_list_conversations to find conversations, or agy_list_projects to discover target projects.",
+		Description: "Manually move or refresh an existing idle Antigravity conversation in a registered cloud project while retaining its conversation ID and history. Use agy_status to inspect MCP job sync receipts and agy_restart_sync_daemon for a batch refresh explicitly requested by the operator. For an adoption outside the job queue, pass restart_daemon:true only when the operator requests a restart. The restart checks for idle sessions and verifies the updated conversation. Inspect cloud_sync_state separately from local adoption success. already_converted describes the local binding and title at this call. Use agy_get_conversation to verify sync status, agy_list_conversations to find conversations, or agy_list_projects to discover target projects.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in adoptConversationInput) (*mcp.CallToolResult, adoptConversationOutput, error) {
 		res, err := mgr.AdoptConversation(ctx, manager.AdoptConversationInput{
 			ConversationID: in.ConversationID,
@@ -142,22 +135,17 @@ func registerConversations(s *toolServer, mgr *manager.Manager) {
 	// 4. agy_restart_sync_daemon
 	addTool(s, &mcp.Tool{
 		Name:        toolAgyRestartSyncDaemon,
-		Title:       "Graceful restart antigravity sync daemon",
+		Title:       "Refresh Antigravity Remote Control",
 		Annotations: annRestartDaemon,
-		Description: "Use when: explicitly requesting a graceful restart of the Antigravity Language Server / remote-control sync daemon with active session protection (idle guard) and a 15-second cooldown guard. Do not use when: you want to adopt a conversation into a project (use agy_adopt_conversation instead). Use agy_get_conversation or agy_list_conversations to inspect conversation states.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in restartSyncDaemonInput) (*mcp.CallToolResult, restartSyncDaemonOutput, error) {
+		Description: "Use only when the operator explicitly requests a Remote Control restart. When idle, restart once to refresh pending MCP job revisions, then report confirmed_jobs and pending_jobs. Check daemon_restarted to detect an idle guard or cooldown skip. Use agy_adopt_conversation to register a conversation outside the job queue. Use agy_get_conversation or agy_list_conversations to inspect conversation states.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in restartSyncDaemonInput) (*mcp.CallToolResult, manager.DaemonRestartResult, error) {
 		res, err := mgr.RestartSyncDaemon(ctx, in.Force)
 		if err != nil {
-			return nil, restartSyncDaemonOutput{}, err
+			return nil, manager.DaemonRestartResult{}, err
 		}
 		if res == nil {
-			return nil, restartSyncDaemonOutput{Success: false}, nil
+			return nil, manager.DaemonRestartResult{}, nil
 		}
-		return nil, restartSyncDaemonOutput{
-			Success:             res.Success,
-			DaemonRestarted:     res.DaemonRestarted,
-			DaemonRestartReason: res.DaemonRestartReason,
-			ActiveSessionsCount: res.ActiveSessionsCount,
-		}, nil
+		return nil, *res, nil
 	})
 }

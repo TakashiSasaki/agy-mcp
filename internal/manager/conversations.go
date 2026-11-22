@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -61,7 +64,7 @@ type AdoptConversationInput struct {
 	Project        string `json:"project,omitempty" jsonschema:"target project ID, name, or directory path. Required if the conversation has no current cloud project"`
 	Title          string `json:"title,omitempty" jsonschema:"optional title to assign; if omitted, retains existing non-empty title or derives from user prompt preview"`
 	RestartDaemon  *bool  `json:"restart_daemon,omitempty" jsonschema:"whether to attempt a graceful restart of antigravity-cli-daemon if idle (default: false)"`
-	ForceRestart   bool   `json:"force_restart,omitempty" jsonschema:"if true, bypasses the idle check and forces daemon restart (dangerous, defaults to false)"`
+	ForceRestart   bool   `json:"force_restart,omitempty" jsonschema:"skip the restart cooldown. Bypasses the active-session check only on unmanaged profiles (default false)"`
 }
 
 // AdoptConversationResult returns the outcome of conversation adoption and verification.
@@ -92,6 +95,8 @@ type DaemonRestartResult struct {
 	DaemonRestarted     bool   `json:"daemon_restarted" jsonschema:"true if antigravity-cli-daemon was restarted"`
 	DaemonRestartReason string `json:"daemon_restart_reason" jsonschema:"explanation of restart outcome"`
 	ActiveSessionsCount int    `json:"active_sessions_count" jsonschema:"number of currently active sessions detected"`
+	ConfirmedJobs       int    `json:"confirmed_jobs" jsonschema:"number of pending jobs confirmed after this restart"`
+	PendingJobs         int    `json:"pending_jobs" jsonschema:"number of jobs still awaiting Remote Control confirmation"`
 }
 
 type projectConversationStats struct {
@@ -348,36 +353,104 @@ func (m *Manager) GetConversation(conversationID string) (*ConversationSummaryIt
 	return &res.Conversations[0], nil
 }
 
-// RestartSyncDaemon exposes standalone graceful restart functionality.
+// RestartSyncDaemon explicitly refreshes the daemon and any pending job revisions.
 func (m *Manager) RestartSyncDaemon(ctx context.Context, force bool) (*DaemonRestartResult, error) {
+	return m.refreshDaemon(ctx, force, nil)
+}
+
+// ApplyAGYUpdate runs the installed updater's cutover command while Remote
+// Control is stopped, after protecting the queued conversation revisions.
+func (m *Manager) ApplyAGYUpdate(ctx context.Context, args []string) (*DaemonRestartResult, error) {
+	if len(args) == 0 {
+		return nil, errors.New("an AGY cutover command is required")
+	}
 	release, managed, err := m.cloudManualGate()
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	if managed {
-		_, active, err := m.cloudJobs()
-		if err != nil {
-			return nil, err
-		}
-		if active {
-			return &DaemonRestartResult{Success: true, DaemonRestartReason: "an MCP job is active"}, nil
-		}
+	if !managed {
+		return nil, errors.New("AGY cutover requires a managed sync profile")
 	}
-	restarted, reason, activeCount, err := m.restartSyncDaemon(ctx, force, nil)
+	return m.restartPendingCloudJobs(ctx, true, managed, func(ctx context.Context) error {
+		cmd := probeCmd(ctx, args[0], args[1:]...)
+		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+		return cmd.Run()
+	})
+}
+
+func (m *Manager) refreshDaemon(ctx context.Context, force bool, prepare func(context.Context) error) (*DaemonRestartResult, error) {
+	release, managed, err := m.cloudManualGate()
 	if err != nil {
 		return nil, err
 	}
-	return &DaemonRestartResult{
-		Success:             true,
-		DaemonRestarted:     restarted,
-		DaemonRestartReason: reason,
-		ActiveSessionsCount: activeCount,
-	}, nil
+	defer release()
+	return m.restartPendingCloudJobs(ctx, force, managed, prepare)
+}
+
+// The caller holds the profile admission lock on a managed installation.
+func (m *Manager) restartPendingCloudJobs(ctx context.Context, force, managed bool, extraPrepare func(context.Context) error) (*DaemonRestartResult, error) {
+	out := &DaemonRestartResult{Success: true}
+	var batch []cloudJob
+	var targets map[string]daemonConversation
+	if managed {
+		jobs, active, err := m.cloudJobs()
+		if err != nil {
+			return nil, err
+		}
+		out.PendingJobs = len(jobs)
+		if active {
+			out.DaemonRestartReason = "an MCP job is active"
+			return out, nil
+		}
+		if len(jobs) != 0 {
+			batch, err = m.reconcileCloudJobs(ctx, jobs, true)
+			if err != nil {
+				return nil, err
+			}
+			if len(batch) != 0 {
+				targets, err = m.cloudRefreshTargets(ctx, batch)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	prepare := extraPrepare
+	if len(targets) > 0 {
+		prepare = func(ctx context.Context) error {
+			if err := m.prepareCloudBatch(ctx, targets); err != nil {
+				return err
+			}
+			if extraPrepare != nil {
+				return extraPrepare(ctx)
+			}
+			return nil
+		}
+	}
+	restarted, reason, activeCount, err := m.restartSyncDaemon(ctx, force, managed, prepare)
+	out.DaemonRestarted, out.DaemonRestartReason, out.ActiveSessionsCount = restarted, reason, activeCount
+	if err != nil {
+		return out, err
+	}
+	if restarted && len(batch) != 0 {
+		out.ConfirmedJobs, err = m.verifyCloudBatch(ctx, batch, targets)
+		if err != nil {
+			return out, err
+		}
+	}
+	if managed && out.PendingJobs != 0 {
+		jobs, _, err := m.cloudJobs()
+		if err != nil {
+			return out, err
+		}
+		out.PendingJobs = len(jobs)
+	}
+	return out, nil
 }
 
 // restartSyncDaemon performs an idle-checked graceful restart of antigravity-cli-daemon.
-func (m *Manager) restartSyncDaemon(ctx context.Context, force bool, prepare func(context.Context) error) (restarted bool, reason string, active int, err error) {
+func (m *Manager) restartSyncDaemon(ctx context.Context, force, managed bool, prepare func(context.Context) error) (restarted bool, reason string, active int, err error) {
 	m.daemonRestartMu.Lock()
 	defer m.daemonRestartMu.Unlock()
 
@@ -393,13 +466,23 @@ func (m *Manager) restartSyncDaemon(ctx context.Context, force bool, prepare fun
 		defer m.xlock.unlock(daemonKey)
 	}
 
-	now := time.Now()
-	if !force && now.Sub(m.lastDaemonRestart) < 15*time.Second {
-		rem := 15*time.Second - now.Sub(m.lastDaemonRestart)
+	const cooldown = 15 * time.Second
+	now, last := time.Now(), m.lastDaemonRestart
+	var journal cloudMaintenance
+	if managed {
+		now = m.now()
+		journal, err = m.cloudJournal()
+		if err != nil {
+			return false, "could not read Remote Control maintenance record", 0, err
+		}
+		last = journal.LastRestart
+	}
+	if !force && now.Sub(last) < cooldown {
+		rem := cooldown - now.Sub(last)
 		return false, fmt.Sprintf("debounced restart: last restart was %v ago (cooldown %v remaining)", now.Sub(m.lastDaemonRestart).Round(time.Second), rem.Round(time.Second)), 0, nil
 	}
 
-	if !force {
+	if managed || !force {
 		dbPath := m.conversationsDBPath
 		if dbPath == "" {
 			dbPath = defaultConversationsDBPath()
@@ -413,6 +496,16 @@ func (m *Manager) restartSyncDaemon(ctx context.Context, force bool, prepare fun
 		}
 	}
 
+	if managed {
+		journal.NeedsStart = true
+		if err := m.writeCloudJSON(cloudJournalFile, journal); err != nil {
+			return false, "could not record Remote Control maintenance", 0, err
+		}
+		// Use an ordered stop and start even for a restart with no pending jobs.
+		if prepare == nil {
+			prepare = func(context.Context) error { return nil }
+		}
+	}
 	restart := m.restartDaemonCmd
 	if restart == nil {
 		restart = restartRemoteControlDaemon
@@ -423,18 +516,35 @@ func (m *Manager) restartSyncDaemon(ctx context.Context, force bool, prepare fun
 	restarted, err = restart(restartCtx, prepare)
 	if restarted {
 		m.lastDaemonRestart = time.Now()
+		if managed {
+			err = errors.Join(err, m.writeCloudJSON(cloudJournalFile, cloudMaintenance{LastRestart: m.now().UTC()}))
+			log.Printf("cloud sync explicitly restarted Remote Control")
+		}
 	}
 	if err != nil {
 		return restarted, fmt.Sprintf("daemon refresh error: %v", err), 0, err
 	}
 
-	return true, "antigravity-cli-daemon restarted gracefully", 0, nil
+	return restarted, "antigravity-cli-daemon restarted gracefully", 0, nil
+}
+
+func remoteControlCommand(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := probeCmd(ctx, "systemctl", append([]string{"--user"}, args...)...)
+	// A stdio launcher can omit the user bus environment while running as the
+	// same user as systemd. Use the standard local bus when it actually exists.
+	if runtime.GOOS == cloudLinux && os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" && os.Getenv("XDG_RUNTIME_DIR") == "" {
+		dir := fmt.Sprintf("/run/user/%d", os.Getuid())
+		if info, err := os.Stat(filepath.Join(dir, "bus")); err == nil && info.Mode()&os.ModeSocket != 0 {
+			cmd.Env = append(cmd.Environ(), "XDG_RUNTIME_DIR="+dir)
+		}
+	}
+	return cmd
 }
 
 func restartRemoteControlDaemon(ctx context.Context, prepare func(context.Context) error) (started bool, err error) {
 	const service = remoteControlService
 	if prepare == nil {
-		err = probeCmd(ctx, "systemctl", "--user", "restart", service).Run()
+		err = remoteControlCommand(ctx, "restart", service).Run()
 		return err == nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -442,14 +552,14 @@ func restartRemoteControlDaemon(ctx context.Context, prepare func(context.Contex
 	}
 	stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 	defer cancelStop()
-	if err := probeCmd(stopCtx, "systemctl", "--user", "stop", service).Run(); err != nil {
+	if err := remoteControlCommand(stopCtx, "stop", service).Run(); err != nil {
 		return false, fmt.Errorf("stop Remote Control daemon: %w", err)
 	}
 	// Restore the service even when the tool call is cancelled during preparation.
 	defer func() {
 		startCtx, cancelStart := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 		defer cancelStart()
-		startErr := probeCmd(startCtx, "systemctl", "--user", "start", service).Run()
+		startErr := remoteControlCommand(startCtx, "start", service).Run()
 		started = startErr == nil
 		if startErr != nil {
 			err = errors.Join(err, fmt.Errorf("start Remote Control daemon: %w", startErr))

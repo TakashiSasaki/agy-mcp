@@ -32,8 +32,9 @@ Every job runs `agy --output-format stream-json`, and the supervisor decodes tha
 ## What it provides
 
 - `agy_run` / `agy_status` / `agy_cancel`: start an AGY job with a required cloud `project`, inspect execution and sync independently, or cancel execution.
-- `agy_run_sync`: start a job and wait for execution and required cloud sync inline. Use the returned `job_id` with `agy_wait` or `agy_status` if either phase exceeds the wait cap.
-- `agy_wait`: block until an already-started job finishes (bounded, with MCP progress notifications); one call replaces an `agy_status` poll loop.
+- `agy_run_sync`: start a job and wait for its result inline. Pass `wait_for_cloud: true` to also wait for a cloud receipt.
+- `agy_wait`: wait for an existing job to finish within a time limit, with optional MCP progress notifications. Pass `wait_for_cloud: true` to also wait for its cloud receipt.
+- `agy_restart_sync_daemon`: explicitly refresh Remote Control and report how many pending job revisions the daemon confirmed.
 - `agy_list_jobs`: recover retained jobs by working directory, label, state or the original idempotency key.
 - `agy_get_result`: retrieve terminal result text in bounded UTF-8 pages.
 - `agy_info`: inspect runtime defaults, the actual tool catalog, cached quota and an optional model-list authentication probe without starting an agent turn.
@@ -50,9 +51,9 @@ Every job runs `agy --output-format stream-json`, and the supervisor decodes tha
 - `agy_create_project`: register an existing server-side folder as an Antigravity project and return its ID without a model turn.
 - `agy_resolve_workspace`: resolve a project name, project ID, repository URL, or directory path and optional branch into an unambiguous concrete filesystem directory for `agy_run`.
 
-Every new `agy_run` or `agy_run_sync` request supplies `prompt` and `project`. When the request or conversation identifies the project, pass its registered cloud project ID or unique name directly. Otherwise use `agy_select_project` and wait for the user's choice. Optional `title` sets the conversation display title. Omission keeps an existing title or derives one from the prompt preview. `cwd` still determines execution. Continuing an already-cloud conversation requires its current cloud project. A continuation waits for any prior job on the same conversation to settle its sync.
+Every new `agy_run` or `agy_run_sync` request supplies `prompt` and `project`. When the request or conversation identifies the project, pass its registered cloud project ID or unique name directly. Otherwise use `agy_select_project` and wait for the user's choice. Optional `title` sets the conversation display title. Omission keeps an existing title or derives one from the prompt preview. `cwd` still determines execution. Continuing an already-cloud conversation requires its current cloud project. A prior job's pending cloud receipt does not block continuation once its local revision is recorded.
 
-Job execution `state` and `cloud_sync_state` are independent. A finished job may still be `pending` or temporarily `unavailable` for sync. Poll or wait on its existing `job_id`. `confirmed` is a receipt that the Remote Control daemon persisted the required project, title and conversation revision. `failed` with `cloud_sync_reason` reports a terminal sync failure, such as AGY exiting without a conversation ID. Existing jobs without sync intent remain readable. Cloud job admission requires AGY 1.5.4 or newer and the Linux systemd [sync worker](docs/self-hosting.md#required-cloud-job-sync).
+Job execution `state` and `cloud_sync_state` are independent. `awaiting_manual_refresh` indicates that the worker has recorded a local revision and is waiting for Remote Control to observe it. The operator can explicitly request one idle-checked restart to refresh pending revisions. `confirmed` records that the daemon holds the current project and title and covers the job's revision. `failed` with `cloud_sync_reason` reports a terminal sync failure, such as AGY exiting without a conversation ID. Existing jobs without sync intent remain readable. Cloud job admission requires AGY 1.5.4 or newer and the Linux systemd [sync worker](docs/self-hosting.md#cloud-job-sync).
 
 `agy_run` and `agy_run_sync` also take optional per-run controls: pick the `model`, reasoning `effort` (`low`/`medium`/`high`/`xhigh`/`max`), execution `mode` (`accept-edits`/`auto`; `plan` is refused, see the constraints below), a named `agent`, `sandbox` terminal restrictions, and a `json_schema` to constrain the result to structured output. Those run-shaping values are forwarded to `agy`; `idempotency_key` is handled only by agy-mcp and is never forwarded.
 
@@ -230,9 +231,9 @@ Or add to your MCP client config:
 ## Tools
 
 - `agy_run(prompt, project, title?, model?, effort?, mode?, agent?, sandbox?, dirs?, project_rules?, conversation_id?, continue_latest?, cwd?, timeout?, json_schema?, idempotency_key?, priority?, task_label?, artifact_dirs?, expected_git_branch?, expected_git_head?)` -> `{ job_id, conversation_id?, state, cloud_project_id, cloud_sync_state, quota? }`
-- `agy_run_sync(prompt, project, title?, model?, effort?, mode?, agent?, sandbox?, dirs?, project_rules?, conversation_id?, continue_latest?, cwd?, timeout?, json_schema?, idempotency_key?, priority?, task_label?, artifact_dirs?, expected_git_branch?, expected_git_head?, wait?, include_result?)` -> `{ job_id, state, elapsed, result?, error?, failure_reason?, recovery?, retryable?, error_id?, conversation_id?, cloud_project_id?, cloud_sync_state?, cloud_sync_reason?, execution_cwd?, git_branch?, git_head?, git_dirty?, model?, requested_model?, selected_model?, selected_model_source?, effective_model, effective_model_source?, partial, num_turns?, usage?, job_usage?, usage_scope?, step_type?, quota?, note? }`
+- `agy_run_sync(prompt, project, title?, model?, effort?, mode?, agent?, sandbox?, dirs?, project_rules?, conversation_id?, continue_latest?, cwd?, timeout?, json_schema?, idempotency_key?, priority?, task_label?, artifact_dirs?, expected_git_branch?, expected_git_head?, wait?, include_result?, wait_for_cloud?)` -> `{ job_id, state, elapsed, result?, error?, failure_reason?, recovery?, retryable?, error_id?, conversation_id?, cloud_project_id?, cloud_sync_state?, cloud_sync_reason?, execution_cwd?, git_branch?, git_head?, git_dirty?, model?, requested_model?, selected_model?, selected_model_source?, effective_model, effective_model_source?, partial, num_turns?, usage?, job_usage?, usage_scope?, step_type?, quota?, note? }`
 - `agy_status(job_id, include_result?)` -> `{ job_id, state, elapsed, result?, error?, failure_reason?, recovery?, retryable?, error_id?, conversation_id?, cloud_project_id?, cloud_sync_state?, cloud_sync_reason?, execution_cwd?, git_branch?, git_head?, git_dirty?, model?, requested_model?, selected_model?, selected_model_source?, effective_model, effective_model_source?, partial, num_turns?, usage?, job_usage?, usage_scope?, step_type?, quota? }`
-- `agy_wait(job_id, wait?, include_result?)` -> `{ job_id, state, elapsed, result?, error?, failure_reason?, recovery?, retryable?, error_id?, conversation_id?, cloud_project_id?, cloud_sync_state?, cloud_sync_reason?, execution_cwd?, git_branch?, git_head?, git_dirty?, model?, requested_model?, selected_model?, selected_model_source?, effective_model, effective_model_source?, partial, num_turns?, usage?, job_usage?, usage_scope?, step_type?, quota?, note? }`
+- `agy_wait(job_id, wait?, include_result?, wait_for_cloud?)` -> `{ job_id, state, elapsed, result?, error?, failure_reason?, recovery?, retryable?, error_id?, conversation_id?, cloud_project_id?, cloud_sync_state?, cloud_sync_reason?, execution_cwd?, git_branch?, git_head?, git_dirty?, model?, requested_model?, selected_model?, selected_model_source?, effective_model, effective_model_source?, partial, num_turns?, usage?, job_usage?, usage_scope?, step_type?, quota?, note? }`
 - `agy_cancel(job_id)` -> `{ state }`
 - `agy_usage(max_age?, models?)` -> `{ checked_at, groups, model_groups }`, each group `{ name, description?, level, remaining_percent, window, reset_time?, buckets }`
 - `agy_list_jobs(cwd?, task_label?, state?, idempotency_key?, limit?, offset?)` -> `{ jobs, total_count, next_offset? }`
@@ -261,11 +262,11 @@ All execution and schema-file paths refer to the server host, which can differ f
 
 1. Discover available tools. Use `agy_info(tool: "agy_run")` to read the connected server's tool schema. Compare `server_version` with the source you are inspecting. A job's `git_head` identifies its execution worktree revision. `auth_status: "not_checked"` means no authentication probe was requested. `check_auth: true` probes model-list access. For a fresh quota reading, use `agy_usage`.
 2. Make the prompt self-contained: state the absolute `cwd`, scope, source revision when relevant, acceptance criteria, expected output and permitted edits. The delegated agent cannot see the calling conversation. Ask for shell verification in the foreground. A review prompt and the CLI `sandbox` flag do not establish filesystem read-only access; `agy_info.runtime.read_only_enforced` is currently `false`.
-3. Record the idempotency key before submission, together with a short `task_label`. Both run tools schedule cloud sync. `agy_run_sync` waits inline for execution and sync. When either phase remains pending, follow the same `job_id` with `agy_wait` or `agy_status`. On a start refusal, inspect `start_error_code`, `job_started` and `next_action`.
+3. Record the idempotency key before submission, together with a short `task_label`. Both run tools save the local conversation. `agy_run_sync` waits inline for execution. Follow a still-running job with `agy_wait` or `agy_status` and the same `job_id`. On a start refusal, inspect `start_error_code`, `job_started` and `next_action`.
 4. If the handle is lost, call `agy_list_jobs` with the original `idempotency_key` or label and cwd, then inspect the match. Listing covers the configured retained job store, not agy's conversation history. It omits prompts, raw arguments, errors, result bodies and idempotency tokens. Labels match case-insensitive substrings; other filters match exactly, with cwd canonicalized. An exact key search can recover a readable match despite an unreadable record. It omits metadata-only records left before supervisor admission. A missing match can also mean admission is still in progress, so replay the exact saved request. If it finds no match after an incomplete scan, it returns an error. Default page size is 20, maximum 100. Results sort by start time descending, then job ID descending. `total_count` is a scan observation; concurrent starts or expiry can shift offset pages. Listing does not collect results.
 5. Use `agy_wait` or `agy_status` with `include_result: false` for metadata, then `agy_get_result` for terminal text. Inspect `state`, `partial`, `failure_reason`, `retryable` and recovery advice before adopting the answer or continuing. Retrieval succeeding does not mean the task succeeded. Verify edits and acceptance criteria in the caller's workspace before committing.
 
-For a continuation, use the original `conversation_id`, the cloud project and a new idempotency key after sync settles. Use `agy_adopt_conversation` to move or refresh an existing idle conversation manually. Search retained jobs with `agy_list_jobs`, Antigravity conversation history with `agy_list_conversations`, and recent CLI-cached IDs by workspace with `list_sessions`. Use `agy_get_conversation` for the sync status of a known conversation.
+For a continuation, use the original `conversation_id`, the cloud project and a new idempotency key after the previous turn finishes. Use `agy_adopt_conversation` to move or refresh an existing idle conversation manually. Search retained jobs with `agy_list_jobs`, Antigravity conversation history with `agy_list_conversations`, and recent CLI-cached IDs by workspace with `list_sessions`. Use `agy_get_conversation` for the sync status of a known conversation.
 
 ### Reviews with inspectable evidence
 
@@ -438,7 +439,7 @@ only reads project registrations and does not start a job. Select `cwd`
 separately when a project has more than one possible execution directory.
 
 `agy_create_project(root)` accepts an existing absolute directory on the server.
-It uses a [write-protected AGY 1.5.4 or newer installation](docs/self-hosting.md#required-cloud-job-sync) on
+It uses a [write-protected AGY 1.5.4 or newer installation](docs/self-hosting.md#cloud-job-sync) on
 Linux to register one folder. AGY derives a new project's display name from
 that folder. The tool returns the stored `project_id` for use as
 `project` on a later run. A retry for the same folder returns its unique
@@ -456,8 +457,8 @@ keeps its ID, history, and recorded workspace URIs. Omit the title to keep it
 or derive one from the preview.
 
 Pass `restart_daemon: true` to refresh the systemd-managed Remote Control
-daemon when idle and wait briefly for it to pick up the change. The refresh
-removes only the conversation's stale entries from the CLI and daemon
+daemon when the operator explicitly requests a restart. The refresh prepares
+the adopted conversation and queued jobs and removes their stale entries from the CLI and daemon
 summary snapshots while the daemon is stopped. AGY rebuilds these entries on
 startup. With the default
 `false`, repeat the adoption with `restart_daemon: true` when a refresh is
@@ -475,6 +476,12 @@ snapshot cannot be read. Conversation lookups also return `local_only` for
 conversations outside cloud projects or without a title. Adoption
 `success` reports the local change. `post_restart_verified` records that
 the call restarted the daemon and observed the updated summary.
+
+For pending MCP jobs, call `agy_restart_sync_daemon` when the operator requests
+a refresh. When idle, it restarts once for the batch and returns
+`daemon_restarted`, `confirmed_jobs` and `pending_jobs`. A newer revision
+can cover several jobs on the same conversation. The host command
+`agy-mcp sync-refresh` performs the same operation.
 
 See [AGY conversation adoption and Remote Control summaries](docs/agy-conversation-adoption.md)
 for the measured storage layout, startup reconciliation, and history checks.
@@ -578,9 +585,10 @@ refused rather than started if the lock cannot be taken, so cross-process exclus
 silently lapse. And across a server restart there is a brief window, while a manager process is
 down, before it re-takes the per-conversation `flock` for jobs whose supervisor outlived it; the
 live-job scan during `StartJob` still detects those surviving supervisors in the shared job store.
-When cloud sync retries an `unavailable` conversation revision, it accepts lagging summary rows
-when trajectory steps exist, caps retries at 10 attempts before settling to `failed`, and does not
-hold the profile drain lock on retrying jobs while other work is active.
+When the worker retries local persistence, it accepts lagging summary rows
+when trajectory steps exist and caps local retries at 10 attempts before
+settling to `failed`. A recorded local revision can remain pending until an
+explicit refresh.
 
 ### Quota
 
@@ -644,7 +652,7 @@ The exit code is meant for a setup script or CI: `0` when nothing is broken (a w
 
 On POSIX, both wait subcommands install their SIGINT/SIGTERM handler only after parsing flags, resolving the job state directory and building the wait manager (and hook-wait also reads its payload from stdin first), so a signal sent immediately after launch can land before the handler exists and kill the process outright, losing the interrupt exit code. A parent that intends to interrupt a wait can close that window by setting `AGY_MCP_WAIT_READY_FILE`: the subcommand creates that file the moment the handler is in place, so waiting for it to appear makes the signal deliverable. Leave it unset and nothing is written. Three caveats, because existence is the entire signal: the path must be absolute (a relative one resolves against each process's own working directory, and hook-wait runs from the session cwd), it must be fresh and unique per invocation (a file left from an earlier run satisfies the wait immediately and hands back the race), and the parent still needs its own timeout, since both subcommands have exit paths that return before any handler is armed. An existing file at that path is refused rather than overwritten, so pointing the variable at something that matters destroys nothing; that protects the file, not the handshake, which is why the path has to be fresh.
 
-MCP clients can call `agy_wait` with the `job_id` from either run tool. It waits for execution and any required cloud sync to settle, bounded by `wait`. The default and ceiling are 90s, configurable with `AGY_MCP_SYNC_WAIT_CAP`. To wait another window, call `agy_wait` with the same `job_id`.
+MCP clients can call `agy_wait` with the `job_id` from either run tool. It waits for execution, bounded by `wait`. Pass `wait_for_cloud: true` to observe cloud confirmation within the same deadline. The default and ceiling are 90s, configurable with `AGY_MCP_SYNC_WAIT_CAP`. To wait another window, call `agy_wait` with the same `job_id`.
 
 ## HTTP mode
 

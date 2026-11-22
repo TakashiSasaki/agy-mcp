@@ -98,12 +98,16 @@ revision at admission and verifies that the new turn advanced it. The worker
 compares the SQLite and CLI revisions with the actual step count in the
 trajectory before pinning the target in the job's sync receipt.
 
+Completed jobs can return their results and continue the same conversation
+while Remote Control confirmation is pending. Use `agy_restart_sync_daemon`
+or `agy-mcp sync-refresh` for an explicit idle-checked refresh of the pending
+batch. One daemon revision can confirm multiple jobs on the same conversation.
+
 MEASURED against AGY 1.5.3 through MCP. Passing `--project` on a fresh
 headless run recorded the requested project in the trajectory and CLI
 summary. The running Remote Control daemon still had no entry for that
-conversation. The initial integrated build therefore uses the worker's
-post-execution adoption. It skips a restart when the daemon already covers
-the pinned revision and the CLI snapshot contains no stale entry for it.
+conversation. The worker records local adoption after execution and confirms
+jobs directly when both summary snapshots provide sufficient revision evidence.
 
 On the deployed Linux/systemd build `a3977f5`, two parallel jobs reached
 `confirmed` after one daemon restart. A continuation reused the original ID,
