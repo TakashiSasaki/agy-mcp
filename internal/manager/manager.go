@@ -37,6 +37,7 @@ type Manager struct {
 	cacheFile           string     // agy conversation cache (last_conversations.json); injectable for tests
 	projectsDir         string     // config directory for projects (~/.gemini/config/projects); injectable for tests
 	dataDir             string     // root directory for repositories (/data); injectable for tests
+	canonicalWorktree   string     // canonical git worktree for RuntimeInfo; defaults to /data/agy-mcp/codex/local-enhancements
 	conversationsDBPath string     // path to conversation_summaries.db; injectable for tests
 	daemonRestartMu     sync.Mutex
 	lastDaemonRestart   time.Time

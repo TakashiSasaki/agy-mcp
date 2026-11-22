@@ -45,6 +45,8 @@ type ProcessOutcome struct {
 	SignalTermination *bool      `json:"signal_termination,omitempty" jsonschema:"whether AGY was terminated by a signal according to the OS wait status; absent on old receipts or when spawning failed"`
 	TimedOut          bool       `json:"timed_out" jsonschema:"the supervisor deadline caused process termination"`
 	Cancelled         bool       `json:"cancelled" jsonschema:"the supervisor cancellation caused process termination"`
+	EndGitHead        string     `json:"end_git_head,omitempty" jsonschema:"full Git commit object ID of execution_cwd observed when the job ended; absent outside Git or when unavailable"`
+	EndGitBranch      string     `json:"end_git_branch,omitempty" jsonschema:"git branch of execution_cwd observed when the job ended; absent outside Git or on detached HEAD"`
 }
 
 // ExitSentinel maps the observed process exit to the job completion code.

@@ -327,6 +327,8 @@ type statusOutput struct {
 	GitBranch    string `json:"git_branch,omitempty" jsonschema:"git branch of execution_cwd when inside a git repository"`
 	GitHead      string `json:"git_head,omitempty" jsonschema:"git commit SHA of execution_cwd when inside a git repository"`
 	GitDirty     *bool  `json:"git_dirty,omitempty" jsonschema:"true when the git worktree at execution_cwd has uncommitted changes"`
+	EndGitBranch string `json:"end_git_branch,omitempty" jsonschema:"git branch of execution_cwd observed when the job reached a terminal state"`
+	EndGitHead   string `json:"end_git_head,omitempty" jsonschema:"full Git commit object ID of execution_cwd observed when the job reached a terminal state; pass directly as expected_git_head to follow-up jobs"`
 	// StepType answers "what is it doing" for a running job, which is the whole
 	// point of polling one. It reaches the wire as well as the progress
 	// notification because Claude Code never surfaces notifications to the model.
@@ -402,6 +404,8 @@ func toStatusOutput(st manager.Status) statusOutput {
 		GitBranch:            st.GitBranch,
 		GitHead:              st.GitHead,
 		GitDirty:             st.GitDirty,
+		EndGitBranch:         st.EndGitBranch,
+		EndGitHead:           st.EndGitHead,
 	}
 	if u := st.Usage; u != nil {
 		out.Usage = &usageOutput{

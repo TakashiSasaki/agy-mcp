@@ -95,13 +95,15 @@ func registerInfo(s *toolServer, mgr *manager.Manager) {
 		if err != nil {
 			return nil, infoOutput{}, err
 		}
+		ver := ServerVersion()
+		runtime.ServerBehindWorktree = manager.ServerBehindWorktree(ver, runtime.WorktreeHead)
 		names := make([]string, 0, len(s.catalog))
 		for _, tool := range s.catalog {
 			names = append(names, tool.Name)
 		}
 		slices.Sort(names)
 		return nil, infoOutput{
-			APIVersion: "1", ServerVersion: ServerVersion(), Runtime: runtime,
+			APIVersion: "1", ServerVersion: ver, Runtime: runtime,
 			MaxInlineWait: maxSyncWait().String(), Quota: quotaFor(mgr),
 			ToolNames: names, ToolCount: len(names), CatalogSHA256: catalogDigest(s.catalog),
 			InstructionsBytes: len(serverInstructions), InstructionsSHA256: textSHA256(serverInstructions), Contract: contract,

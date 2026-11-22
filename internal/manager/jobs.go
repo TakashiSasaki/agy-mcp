@@ -29,6 +29,9 @@ type JobSummary struct {
 	FailureReason     string `json:"failure_reason,omitempty" jsonschema:"the existing job failure category, when failed"`
 	StartedAt         string `json:"started_at,omitempty" jsonschema:"UTC RFC 3339 start timestamp; absent if unknown"`
 	ProgressUpdatedAt string `json:"progress_updated_at,omitempty" jsonschema:"UTC RFC 3339 timestamp of the last observed progress update"`
+	StepIndex         int    `json:"step_index,omitempty" jsonschema:"last observed CLI step index while running; absent on terminal jobs or before the first step"`
+	ToolName          string `json:"tool_name,omitempty" jsonschema:"last observed tool name executed by agy while running; absent on terminal jobs or when unavailable"`
+	Elapsed           string `json:"elapsed,omitempty" jsonschema:"rounded elapsed duration while running; absent on terminal jobs"`
 }
 
 type JobPage struct {
@@ -137,12 +140,18 @@ func (m *Manager) ListJobs(q JobQuery) (JobPage, error) {
 		if index < q.Offset || len(out.Jobs) >= q.Limit {
 			continue
 		}
-		out.Jobs = append(out.Jobs, JobSummary{
+		summary := JobSummary{
 			JobID: meta.ID, TaskLabel: meta.TaskLabel, Cwd: meta.Cwd,
 			RequestedModel: meta.Model, ConversationID: st.ConversationID,
 			State: st.State, FailureReason: st.FailureReason,
 			StartedAt: jobTime(meta.StartedAt), ProgressUpdatedAt: jobTime(st.ProgressUpdatedAt),
-		})
+		}
+		if st.State == StateRunning {
+			summary.StepIndex = st.StepIndex
+			summary.ToolName = st.ToolName
+			summary.Elapsed = st.Elapsed.Round(time.Second).String()
+		}
+		out.Jobs = append(out.Jobs, summary)
 	}
 	// A readable exact-key hit can recover a lost handle. A failed scan
 	// cannot establish the absence of that handle.
