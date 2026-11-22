@@ -84,7 +84,7 @@ func TestWorkspaceExactBranchPrecedesAliases(t *testing.T) {
 		path := paths[i]
 		createTestGitRepo(t, path)
 		workspaceGit(t, path, "switch", "-c", branches[i])
-		_, _, trees := inspectProjectGit(path)
+		trees := inspectProjectWorktrees(t.Context(), projectGitDir(path))
 		if len(trees) != 1 {
 			t.Fatalf("invalid worktree fixture for %q: %+v", path, trees)
 		}
@@ -149,7 +149,7 @@ func TestResolveWorkspaceRefusesStaleGitSnapshot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "checkout")
 			createTestGitRepo(t, path)
-			_, _, trees := inspectProjectGit(path)
+			trees := inspectProjectWorktrees(t.Context(), projectGitDir(path))
 			if len(trees) != 1 || trees[0].Branch != "main" || trees[0].HeadFull == "" {
 				t.Fatalf("invalid discovery fixture: %+v", trees)
 			}

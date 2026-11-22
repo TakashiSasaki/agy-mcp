@@ -186,7 +186,8 @@ func (m *Manager) ListConversations(in ListConversationsInput) (*ListConversatio
 	}
 	offset := max(in.Offset, 0)
 
-	projects, err := m.ListProjects("")
+	// Conversation labels and sync scope come from project registrations.
+	projects, err := m.listProjects("", false)
 	if err != nil {
 		projects = []ProjectInfo{}
 	}

@@ -189,11 +189,11 @@ func assertProjectDiscovery(t *testing.T, m *Manager) {
 	}
 
 	// Test ListProjects query filter
-	filtered, err := m.ListProjects("external")
+	filtered, err := m.ListProjects("github.com/example/external-app")
 	if err != nil {
 		t.Fatalf("ListProjects filter failed: %v", err)
 	}
-	if len(filtered) != 1 || filtered[0].Name != "External App" {
+	if len(filtered) != 1 || filtered[0].Name != "External App" || len(filtered[0].Worktrees) != 1 || !filtered[0].Worktrees[0].IsClean {
 		t.Errorf("ListProjects filter = %+v, want 1 project [External App]", filtered)
 	}
 }

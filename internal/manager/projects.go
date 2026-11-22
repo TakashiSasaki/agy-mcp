@@ -71,6 +71,10 @@ func defaultProjectsConfigDir() string {
 // and canonical repositories under /data. Optional syncFilter ("cloud_only", "local_only", "all")
 // filters projects by their cloud synchronization status.
 func (m *Manager) ListProjects(query string, syncFilter ...string) ([]ProjectInfo, error) {
+	return m.listProjects(query, true, syncFilter...)
+}
+
+func (m *Manager) listProjects(query string, includeGit bool, syncFilter ...string) ([]ProjectInfo, error) {
 	projDir := m.projectsDir
 	if projDir == "" {
 		projDir = defaultProjectsConfigDir()
@@ -86,39 +90,23 @@ func (m *Manager) ListProjects(query string, syncFilter ...string) ([]ProjectInf
 	// Fetch conversation counts and last active times from SQLite DB if available
 	stats, _ := m.GetProjectConversationStats()
 
-	// 3. Inspect Git remotes and worktrees for each project
+	var filter string
+	if len(syncFilter) > 0 {
+		filter = strings.ToLower(syncFilter[0])
+	}
+
 	var out []ProjectInfo
 	for _, proj := range projects {
-		remoteURL, defBranch, wts := inspectProjectGit(proj.Root)
-		if remoteURL != "" {
-			proj.RepositoryURL = remoteURL
+		if (filter == "cloud_only" && !proj.IsCloudSynced) || (filter == "local_only" && proj.IsCloudSynced) {
+			continue
 		}
-		if proj.DefaultBranch == "" && defBranch != "" {
-			proj.DefaultBranch = defBranch
-		}
-		if wts == nil {
-			wts = []ProjectWorktree{}
-		}
-		proj.Worktrees = wts
 
+		if includeGit && !populateProjectGit(proj, query) {
+			continue
+		}
 		if s, ok := stats[proj.ID]; ok {
 			proj.ConversationCount = s.Count
 			proj.LastActiveTime = s.LastActive
-		}
-
-		// Apply syncFilter if provided
-		if len(syncFilter) > 0 && syncFilter[0] != "" {
-			f := strings.ToLower(syncFilter[0])
-			if f == "cloud_only" && !proj.IsCloudSynced {
-				continue
-			}
-			if f == "local_only" && proj.IsCloudSynced {
-				continue
-			}
-		}
-
-		if query != "" && !proj.MatchesQuery(query) {
-			continue
 		}
 		out = append(out, *proj)
 	}
@@ -302,49 +290,70 @@ func projectResourcePath(resource string) (string, bool) {
 	return filepath.Clean(path), true
 }
 
-func inspectProjectGit(root string) (remoteURL, defBranch string, worktrees []ProjectWorktree) {
+// populateProjectGit checks the remote before matching because the query can
+// match a repository URL. Worktree inspection is only needed for matching rows.
+func populateProjectGit(project *ProjectInfo, query string) bool {
+	targetGitDir := projectGitDir(project.Root)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	targetGitDir := projectGitDir(root)
-	if targetGitDir == "" {
-		return "", "", nil
+	if targetGitDir != "" {
+		if remoteURL := projectGitRemote(ctx, targetGitDir); remoteURL != "" {
+			project.RepositoryURL = remoteURL
+		}
+	}
+	if query != "" && !project.MatchesQuery(query) {
+		return false
 	}
 
-	// Remote URL
-	cmdRemote := probeCmd(ctx, "git", "--git-dir="+targetGitDir, "remote", "-v")
-	if out, err := cmdRemote.Output(); err == nil {
-		remotes := parseGitRemotes(string(out))
-		if u, ok := remotes["github"]; ok {
-			remoteURL = u
-		} else if u, ok := remotes["origin"]; ok {
-			remoteURL = u
-		} else {
-			for _, u := range remotes {
-				remoteURL = u
+	project.Worktrees = []ProjectWorktree{}
+	if targetGitDir == "" {
+		return true
+	}
+	worktrees := inspectProjectWorktrees(ctx, targetGitDir)
+	if len(worktrees) == 0 {
+		return true
+	}
+	project.Worktrees = worktrees
+	if project.DefaultBranch == "" {
+		project.DefaultBranch = worktrees[0].Branch
+		for _, wt := range worktrees {
+			if wt.Branch == "main" || wt.Branch == "master" {
+				project.DefaultBranch = wt.Branch
 				break
 			}
 		}
 	}
+	return true
+}
 
+func projectGitRemote(ctx context.Context, gitDir string) string {
+	cmd := probeCmd(ctx, "git", "--git-dir="+gitDir, "remote", "-v")
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	remotes := parseGitRemotes(string(out))
+	if u, ok := remotes["github"]; ok {
+		return u
+	}
+	if u, ok := remotes["origin"]; ok {
+		return u
+	}
+	for _, u := range remotes {
+		return u
+	}
+	return ""
+}
+
+func inspectProjectWorktrees(ctx context.Context, gitDir string) []ProjectWorktree {
 	// Both ordinary and shared-bare repositories can own linked worktrees.
-	cmdWt := probeCmd(ctx, "git", "--git-dir="+targetGitDir, "worktree", "list", "--porcelain", "-z")
-	if out, err := cmdWt.Output(); err == nil {
-		worktrees = parseWorktreeList(string(out), targetGitDir)
+	cmd := probeCmd(ctx, "git", "--git-dir="+gitDir, "worktree", "list", "--porcelain", "-z")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
 	}
-
-	// Find default branch
-	for _, wt := range worktrees {
-		if wt.Branch == "main" || wt.Branch == "master" {
-			defBranch = wt.Branch
-			break
-		}
-	}
-	if defBranch == "" && len(worktrees) > 0 {
-		defBranch = worktrees[0].Branch
-	}
-
-	return remoteURL, defBranch, worktrees
+	return parseWorktreeList(string(out), gitDir)
 }
 
 func parseGitRemotes(output string) map[string]string {

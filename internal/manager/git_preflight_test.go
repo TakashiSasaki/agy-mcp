@@ -91,7 +91,7 @@ func TestWorkspaceResolutionExposesFullHeadForPreconditions(t *testing.T) {
 	if !out.Resolved || out.HeadFull != head || !strings.HasPrefix(head, out.Head) || out.Head == head {
 		t.Fatalf("full head missing or short display changed: %+v", out)
 	}
-	_, _, worktrees := inspectProjectGit(repo)
+	worktrees := inspectProjectWorktrees(t.Context(), projectGitDir(repo))
 	if len(worktrees) != 1 || worktrees[0].HeadFull != head {
 		t.Fatalf("discovery lost full head: %+v", worktrees)
 	}
