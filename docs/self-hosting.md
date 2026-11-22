@@ -337,7 +337,7 @@ To roll back, pause new calls, wait for dispatches and jobs to finish, stop the 
 
 ### Compare lookup latency across builds
 
-Build both revisions and start a fresh MCP connection to each under the same account with the same project registry and conversation database. Call `agy_list_projects` with the same selective `query` and `agy_list_conversations` with the same small `limit`. Compare the structured results while the inputs are stable, and measure the time for each tool call. In service journals, use `elapsed_ms` on completed `mcp_request` records to measure handler time separately from client and tunnel time. Project searches can match a Git remote URL, so include a URL query when checking result equivalence. A broad project listing still inspects the worktrees it returns.
+Build both revisions and start a fresh MCP connection to each under the same account with the same project registry and conversation database. Call `agy_list_projects` with the same selective `query` and `agy_list_conversations` with the same small `limit`. Compare the structured results while the inputs are stable, and measure the time for each tool call. In service journals, use `elapsed_ms` on completed `mcp_request` records to measure handler time separately from client and tunnel time. Project searches can match a Git remote URL, so include a URL query when checking result equivalence. For a broad list of project IDs, call `agy_list_projects` with `compact: true`. Compare that call across builds with the same `limit`. Compact summaries preserve remote URLs and default branches while skipping worktree change checks. A full listing still inspects the worktrees it returns.
 
 ## Troubleshoot and recover
 

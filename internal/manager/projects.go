@@ -71,10 +71,23 @@ func defaultProjectsConfigDir() string {
 // and canonical repositories under /data. Optional syncFilter ("cloud_only", "local_only", "all")
 // filters projects by their cloud synchronization status.
 func (m *Manager) ListProjects(query string, syncFilter ...string) ([]ProjectInfo, error) {
-	return m.listProjects(query, true, syncFilter...)
+	return m.listProjects(query, projectGitFull, syncFilter...)
 }
 
-func (m *Manager) listProjects(query string, includeGit bool, syncFilter ...string) ([]ProjectInfo, error) {
+// ListProjectSummaries provides metadata for compact lists and selectors.
+func (m *Manager) ListProjectSummaries(query string, syncFilter ...string) ([]ProjectInfo, error) {
+	return m.listProjects(query, projectGitSummary, syncFilter...)
+}
+
+type projectGitDetail uint8
+
+const (
+	projectGitNone projectGitDetail = iota
+	projectGitSummary
+	projectGitFull
+)
+
+func (m *Manager) listProjects(query string, gitDetail projectGitDetail, syncFilter ...string) ([]ProjectInfo, error) {
 	projDir := m.projectsDir
 	if projDir == "" {
 		projDir = defaultProjectsConfigDir()
@@ -101,7 +114,7 @@ func (m *Manager) listProjects(query string, includeGit bool, syncFilter ...stri
 			continue
 		}
 
-		if includeGit && !populateProjectGit(proj, query) {
+		if gitDetail != projectGitNone && !populateProjectGit(proj, query, gitDetail == projectGitFull) {
 			continue
 		}
 		if s, ok := stats[proj.ID]; ok {
@@ -291,8 +304,9 @@ func projectResourcePath(resource string) (string, bool) {
 }
 
 // populateProjectGit checks the remote before matching because the query can
-// match a repository URL. Worktree inspection is only needed for matching rows.
-func populateProjectGit(project *ProjectInfo, query string) bool {
+// match a repository URL. Matching rows use worktree branches to infer a
+// default branch. Only full listings also read worktree change status.
+func populateProjectGit(project *ProjectInfo, query string, includeWorktrees bool) bool {
 	targetGitDir := projectGitDir(project.Root)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -306,15 +320,16 @@ func populateProjectGit(project *ProjectInfo, query string) bool {
 		return false
 	}
 
-	project.Worktrees = []ProjectWorktree{}
-	if targetGitDir == "" {
+	if includeWorktrees {
+		project.Worktrees = []ProjectWorktree{}
+	}
+	if targetGitDir == "" || (!includeWorktrees && project.DefaultBranch != "") {
 		return true
 	}
 	worktrees := inspectProjectWorktrees(ctx, targetGitDir)
 	if len(worktrees) == 0 {
 		return true
 	}
-	project.Worktrees = worktrees
 	if project.DefaultBranch == "" {
 		project.DefaultBranch = worktrees[0].Branch
 		for _, wt := range worktrees {
@@ -323,6 +338,19 @@ func populateProjectGit(project *ProjectInfo, query string) bool {
 				break
 			}
 		}
+	}
+	if includeWorktrees {
+		for i := range worktrees {
+			worktree := &worktrees[i]
+			if worktree.HeadFull == "" {
+				continue
+			}
+			statusCtx, stop := context.WithTimeout(context.Background(), time.Second)
+			dirty := gitDirty(statusCtx, worktree.Path)
+			stop()
+			worktree.IsClean = dirty != nil && !*dirty
+		}
+		project.Worktrees = worktrees
 	}
 	return true
 }
@@ -377,13 +405,8 @@ func parseWorktreeList(output, bareDir string) []ProjectWorktree {
 			cleanPath := filepath.Clean(curPath)
 			if fi, err := os.Stat(cleanPath); err == nil && fi.IsDir() {
 				var head, fullHead string
-				isClean := false
 				if validExpectedGitHead(curHead) && strings.Trim(curHead, "0") != "" {
 					head, fullHead = curHead[:7], curHead
-					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-					dirty := gitDirty(ctx, cleanPath)
-					cancel()
-					isClean = dirty != nil && !*dirty
 				}
 				branch := strings.TrimPrefix(curBranch, "refs/heads/")
 				worktrees = append(worktrees, ProjectWorktree{
@@ -391,7 +414,6 @@ func parseWorktreeList(output, bareDir string) []ProjectWorktree {
 					HeadFull: fullHead,
 					Branch:   branch,
 					Head:     head,
-					IsClean:  isClean,
 				})
 			}
 		}

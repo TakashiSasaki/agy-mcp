@@ -76,7 +76,11 @@ func registerProjects(s *toolServer, mgr *manager.Manager) {
 		Annotations: annReadLocal,
 		Description: "List registered Antigravity projects and repositories under /data with their paths, git remote URLs, default branches, active linked worktrees, and cloud synchronization status (is_cloud_synced, sync_scope, conversation_count, last_active_time). Every local resource is retained; project IDs can repeat across roots, and distinct registrations sharing a root remain discoverable. Ordinary repositories and shared-bare repositories both enumerate linked worktrees. Local file URIs are decoded; remote file authorities and nonlocal URIs are omitted. Use sync_filter ('cloud_only', 'local_only') to filter by AgiHub cloud synchronization status. Use query to filter by name, ID, or repo URL. Set compact to true for lightweight project summaries without detailed worktrees, deduplicated by ID. Set limit to bound the returned results. Pair with agy_resolve_workspace to resolve a project to a concrete working directory for agy_run.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listProjectsInput) (*mcp.CallToolResult, listProjectsOutput, error) {
-		projs, err := mgr.ListProjects(in.Query, in.SyncFilter)
+		list := mgr.ListProjects
+		if in.Compact {
+			list = mgr.ListProjectSummaries
+		}
+		projs, err := list(in.Query, in.SyncFilter)
 		if err != nil {
 			return nil, listProjectsOutput{}, err
 		}

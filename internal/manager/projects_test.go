@@ -196,6 +196,15 @@ func assertProjectDiscovery(t *testing.T, m *Manager) {
 	if len(filtered) != 1 || filtered[0].Name != "External App" || len(filtered[0].Worktrees) != 1 || !filtered[0].Worktrees[0].IsClean {
 		t.Errorf("ListProjects filter = %+v, want 1 project [External App]", filtered)
 	}
+	summaries, err := m.ListProjectSummaries("github.com/example/test-repo")
+	if err != nil {
+		t.Fatalf("ListProjectSummaries failed: %v", err)
+	}
+	if len(summaries) != 1 || summaries[0].RepositoryURL != testRepoProj.RepositoryURL ||
+		summaries[0].DefaultBranch != testRepoProj.DefaultBranch || len(summaries[0].Worktrees) != 0 {
+		t.Errorf("summary should preserve remote and default branch and omit worktrees: %+v", summaries)
+	}
+
 }
 
 func TestParseGitRemotes(t *testing.T) {

@@ -48,7 +48,7 @@ func selectCloudProject(mgr *manager.Manager, req *mcp.CallToolRequest, in selec
 				Guidance: "User declined form elicitation. You can use agy_list_projects(compact=true) to browse projects and pass project directly to agy_run.",
 			}, nil
 		case "cancel":
-			projects, _ := mgr.ListProjects("", "cloud_only")
+			projects, _ := mgr.ListProjectSummaries("", "cloud_only")
 			choices := cloudProjectChoices(projects, strings.TrimSpace(in.Query))
 			return nil, selectProjectOutput{
 				Status:     "cancelled",
@@ -65,7 +65,7 @@ func selectCloudProject(mgr *manager.Manager, req *mcp.CallToolRequest, in selec
 		}
 	}
 
-	projects, err := mgr.ListProjects("", "cloud_only")
+	projects, err := mgr.ListProjectSummaries("", "cloud_only")
 	if err != nil {
 		return nil, selectProjectOutput{}, err
 	}
