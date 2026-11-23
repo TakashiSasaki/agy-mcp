@@ -74,6 +74,7 @@ type Manager struct {
 	// and without any risk of a package-level var leaking into another test.
 	readStartTimeTicks func(int) (uint64, bool)
 	cloudStartDaemon   func(context.Context) error
+	daemonStateProbe   func(context.Context) (state, advice string, staged bool)
 
 	// testHookMidRelease, when non-nil, is invoked by releaseKey between its two
 	// unlock steps (the cross-process xlock.unlock and the in-process gate.release).

@@ -36,8 +36,11 @@ type RuntimeInfo struct {
 	CanonicalWorktree    string `json:"canonical_worktree,omitempty" jsonschema:"canonical git worktree path hosting source enhancements"`
 	WorktreeHead         string `json:"worktree_head,omitempty" jsonschema:"current Git HEAD commit SHA of canonical_worktree when available"`
 	ServerBehindWorktree bool   `json:"server_behind_worktree" jsonschema:"true when server_version embeds a commit hash that differs from worktree_head"`
-	StagedBinaryPath     string `json:"staged_binary_path,omitempty" jsonschema:"path to a staged replacement binary (<executable_path>.new) awaiting restart, when present on disk"`
-	StagedBinaryPresent  bool   `json:"staged_binary_present" jsonschema:"true when a staged replacement binary exists at <executable_path>.new"`
+	StagedBinaryPath      string `json:"staged_binary_path,omitempty" jsonschema:"path to a staged replacement binary (<executable_path>.new) awaiting restart, when present on disk"`
+	StagedBinaryPresent   bool   `json:"staged_binary_present" jsonschema:"true when a staged replacement binary exists at <executable_path>.new"`
+	DaemonExecutableState string `json:"daemon_executable_state" jsonschema:"Linux snapshot comparing the running antigravity-cli-daemon.service executable inode with its configured ExecStart path: current, replaced, missing, inactive or unknown; other platforms report unknown"`
+	DaemonAdvice          string `json:"daemon_advice,omitempty" jsonschema:"recovery guidance when antigravity-cli-daemon.service is running a replaced or missing executable; no restart is performed"`
+	DaemonStagedPresent   bool   `json:"daemon_staged_present" jsonschema:"true when a staged agy release exists beside the daemon's current path and differs from the running daemon binary"`
 }
 
 func stagedBinaryState() (path string, present bool) {
@@ -134,6 +137,11 @@ func (m *Manager) RuntimeInfo(ctx context.Context, checkAuth bool) (RuntimeInfo,
 		CanonicalWorktree: canonical,
 	}
 	out.ExecutableState, out.ExecutableAdvice = executableState()
+	daemonProbe := m.daemonStateProbe
+	if daemonProbe == nil {
+		daemonProbe = daemonExecutableState
+	}
+	out.DaemonExecutableState, out.DaemonAdvice, out.DaemonStagedPresent = daemonProbe(ctx)
 	out.WorktreeHead = worktreeHead(ctx, canonical)
 	out.StagedBinaryPath, out.StagedBinaryPresent = stagedBinaryState()
 	out.Hostname, _ = os.Hostname()
