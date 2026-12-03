@@ -15,7 +15,7 @@ import (
 // A cache keyed by the stable symlink would accept the replacement without a
 // version probe, including when the replacement is too old.
 func TestManagedAGYRechecksChangedSymlink(t *testing.T) {
-	root := t.TempDir()
+	root := canonicalProjectTestRoot(t)
 	old := filepath.Join(root, "old")
 	replacement := filepath.Join(root, "replacement")
 	for _, name := range []string{old, replacement} {
