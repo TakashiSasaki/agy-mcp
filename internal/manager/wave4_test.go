@@ -149,58 +149,47 @@ func TestListJobsIncludesTerminalGitAndFailureMetadata(t *testing.T) {
 		byID[j.JobID] = j
 	}
 
-	done := byID["j-w4-done"]
-	if done.State != StateDone || done.EndGitHead != doneHead || done.EndGitBranch != "codex/local-enhancements" {
-		t.Fatalf("done summary = %+v, want done with EndGit=(%q, %q)", done, doneHead, "codex/local-enhancements")
+	wantJobs := []JobSummary{
+		{JobID: "j-w4-done", State: StateDone, EndGitHead: doneHead, EndGitBranch: "codex/local-enhancements"},
+		{JobID: "j-w4-fail-retryable", State: StateFailed, FailureReason: ReasonQuotaExhausted, Retryable: new(true), EndGitHead: failRetryableHead, EndGitBranch: "feature/retry"},
+		{JobID: "j-w4-fail-permanent", State: StateFailed, FailureReason: ReasonAgyError, Retryable: new(false), EndGitHead: failPermanentHead, EndGitBranch: "feature/perm"},
+		{JobID: "j-w4-cancelled", State: StateCancelled, EndGitHead: cancelledHead, EndGitBranch: "feature/cancel"},
+		{JobID: "j-w4-running", State: StateRunning},
 	}
-	if done.FailureReason != "" || done.Retryable != nil {
-		t.Fatalf("done job should not carry failure metadata: %+v", done)
+	for i := range wantJobs {
+		want := &wantJobs[i]
+		t.Run(want.JobID, func(t *testing.T) {
+			got, ok := byID[want.JobID]
+			if !ok {
+				t.Fatal("job missing from ListJobs")
+			}
+			assertJobSummaryMetadata(t, &got, want)
+		})
 	}
 
-	failRetry := byID["j-w4-fail-retryable"]
-	if failRetry.State != StateFailed || failRetry.FailureReason != ReasonQuotaExhausted {
-		t.Fatalf("failRetry summary = %+v, want failed/quota_exhausted", failRetry)
-	}
-	if failRetry.Retryable == nil || !*failRetry.Retryable {
-		t.Fatalf("failRetry.Retryable = %v, want *true", failRetry.Retryable)
-	}
-	if failRetry.EndGitHead != failRetryableHead || failRetry.EndGitBranch != "feature/retry" {
-		t.Fatalf("failRetry EndGit = (%q, %q), want (%q, %q)", failRetry.EndGitHead, failRetry.EndGitBranch, failRetryableHead, "feature/retry")
-	}
-
-	failPerm := byID["j-w4-fail-permanent"]
-	if failPerm.State != StateFailed || failPerm.FailureReason != ReasonAgyError {
-		t.Fatalf("failPerm summary = %+v, want failed/agy_error", failPerm)
-	}
-	if failPerm.Retryable == nil || *failPerm.Retryable {
-		t.Fatalf("failPerm.Retryable = %v, want *false", failPerm.Retryable)
-	}
-	if failPerm.EndGitHead != failPermanentHead || failPerm.EndGitBranch != "feature/perm" {
-		t.Fatalf("failPerm EndGit = (%q, %q), want (%q, %q)", failPerm.EndGitHead, failPerm.EndGitBranch, failPermanentHead, "feature/perm")
-	}
 	// Verify explicit retryable:false survives JSON marshaling with omitempty.
-	rawFailPerm, err := json.Marshal(failPerm)
+	rawFailPerm, err := json.Marshal(byID["j-w4-fail-permanent"])
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(rawFailPerm), `"retryable":false`) {
 		t.Fatalf("expected explicit retryable:false in JSON, got %s", rawFailPerm)
 	}
+}
 
-	cancelled := byID["j-w4-cancelled"]
-	if cancelled.State != StateCancelled || cancelled.EndGitHead != cancelledHead || cancelled.EndGitBranch != "feature/cancel" {
-		t.Fatalf("cancelled summary = %+v, want cancelled with EndGit=(%q, %q)", cancelled, cancelledHead, "feature/cancel")
+func assertJobSummaryMetadata(t *testing.T, got, want *JobSummary) {
+	t.Helper()
+	if got.State != want.State || got.FailureReason != want.FailureReason ||
+		got.EndGitHead != want.EndGitHead || got.EndGitBranch != want.EndGitBranch {
+		t.Fatalf("summary = %+v, want state %q, reason %q, and EndGit=(%q, %q)", got, want.State, want.FailureReason, want.EndGitHead, want.EndGitBranch)
 	}
-	if cancelled.FailureReason != "" || cancelled.Retryable != nil {
-		t.Fatalf("cancelled job should not carry failure metadata: %+v", cancelled)
-	}
-
-	running := byID["j-w4-running"]
-	if running.State != StateRunning {
-		t.Fatalf("running state = %q, want running", running.State)
-	}
-	if running.EndGitHead != "" || running.EndGitBranch != "" || running.FailureReason != "" || running.Retryable != nil {
-		t.Fatalf("running job should omit terminal metadata: %+v", running)
+	switch {
+	case want.Retryable == nil:
+		if got.Retryable != nil {
+			t.Fatalf("Retryable = %v, want nil", *got.Retryable)
+		}
+	case got.Retryable == nil || *got.Retryable != *want.Retryable:
+		t.Fatalf("Retryable = %v, want *%t", got.Retryable, *want.Retryable)
 	}
 }
 

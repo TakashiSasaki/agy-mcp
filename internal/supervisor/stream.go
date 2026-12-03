@@ -147,30 +147,34 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 		}
 	}
 	if oc.result != nil {
-		if len(stepUsages) > 0 {
-			var ju streamjson.Usage
-			for _, u := range stepUsages {
-				ju.InputTokens += u.InputTokens
-				ju.OutputTokens += u.OutputTokens
-				ju.ThinkingTokens += u.ThinkingTokens
-				ju.CacheReadTokens += u.CacheReadTokens
-				ju.TotalTokens += u.TotalTokens
-			}
-			oc.result.JobUsage = &ju
-		} else if oc.result.Usage != nil && oc.result.NumTurns <= 1 {
-			oc.result.JobUsage = oc.result.Usage
-		}
-		if oc.result.NumTurns > 1 {
-			oc.result.UsageScope = streamjson.UsageScopeConversationCumulative
-		} else {
-			oc.result.UsageScope = streamjson.UsageScopeJob
-		}
+		finalizeResultUsage(oc.result, stepUsages)
 	}
 	oc.malformed = sr.Malformed()
 	if journal != nil {
 		journal.NoteMalformed(oc.malformed)
 	}
 	return oc
+}
+
+func finalizeResultUsage(result *streamjson.Result, stepUsages map[int]streamjson.Usage) {
+	if len(stepUsages) > 0 {
+		var usage streamjson.Usage
+		for _, step := range stepUsages {
+			usage.InputTokens += step.InputTokens
+			usage.OutputTokens += step.OutputTokens
+			usage.ThinkingTokens += step.ThinkingTokens
+			usage.CacheReadTokens += step.CacheReadTokens
+			usage.TotalTokens += step.TotalTokens
+		}
+		result.JobUsage = &usage
+	} else if result.Usage != nil && result.NumTurns <= 1 {
+		result.JobUsage = result.Usage
+	}
+	if result.NumTurns > 1 {
+		result.UsageScope = streamjson.UsageScopeConversationCumulative
+	} else {
+		result.UsageScope = streamjson.UsageScopeJob
+	}
 }
 
 func recordAgentResponse(step *streamjson.StepUpdate, out io.Writer, telemetry *jobstore.ExecutionTelemetry, seen map[int]bool) {

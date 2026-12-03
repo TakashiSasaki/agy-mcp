@@ -8,10 +8,10 @@ import (
 	"testing"
 )
 
-func initWave3GitRepo(t *testing.T, branch string) (string, func(...string) string) {
+func initWave3GitRepo(t *testing.T, branch string) (dir string, runGit func(...string) string) {
 	t.Helper()
-	dir := t.TempDir()
-	runGit := func(args ...string) string {
+	dir = t.TempDir()
+	runGit = func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 		cmd.Env = append(os.Environ(),

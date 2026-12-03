@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -430,7 +431,7 @@ func readEvidenceOutcomes(dir string) (*jobstore.ProcessOutcome, string, error) 
 func scanEventRecords(reader *bufio.Reader, c *evidenceCursor, size int64, budget, limit int, tailMode bool, kindFilter string, out *EventsPage) error {
 	var allowedKinds []string
 	if kindFilter != "" {
-		for _, k := range strings.Split(kindFilter, ",") {
+		for k := range strings.SplitSeq(kindFilter, ",") {
 			k = strings.TrimSpace(strings.ToLower(k))
 			if k != "" {
 				allowedKinds = append(allowedKinds, k)
@@ -511,28 +512,32 @@ func scanEventRecords(reader *bufio.Reader, c *evidenceCursor, size int64, budge
 		c.Offset += int64(len(line))
 	}
 	if tailMode {
-		if len(allEntries) > limit {
-			allEntries = allEntries[len(allEntries)-limit:]
-		}
-		// Bound to budget from the end
-		tailUsed := 1
-		var kept []EventEntry
-		for i := len(allEntries) - 1; i >= 0; i-- {
-			entry := allEntries[i]
-			encoded, _ := json.Marshal(entry)
-			if len(encoded) >= budget-tailUsed && !entry.PayloadOmitted {
-				entry.Payload, entry.PayloadOmitted = nil, true
-				encoded, _ = json.Marshal(entry)
-			}
-			if tailUsed+len(encoded)+1 > budget {
-				break
-			}
-			kept = append([]EventEntry{entry}, kept...)
-			tailUsed += len(encoded) + 1
-		}
-		out.Events = kept
+		out.Events = tailEventRecords(allEntries, budget, limit)
 	}
 	return nil
+}
+
+func tailEventRecords(entries []EventEntry, budget, limit int) []EventEntry {
+	if len(entries) > limit {
+		entries = entries[len(entries)-limit:]
+	}
+	// Apply the byte budget newest-first, then return events in journal order.
+	used := 1
+	var kept []EventEntry
+	for _, entry := range slices.Backward(entries) {
+		encoded, _ := json.Marshal(entry)
+		if len(encoded) >= budget-used && !entry.PayloadOmitted {
+			entry.Payload, entry.PayloadOmitted = nil, true
+			encoded, _ = json.Marshal(entry)
+		}
+		if used+len(encoded)+1 > budget {
+			break
+		}
+		kept = append(kept, entry)
+		used += len(encoded) + 1
+	}
+	slices.Reverse(kept)
+	return kept
 }
 
 func readLogBytes(f *os.File, offset, size int64, limit int, trimStart, live bool) (content []byte, nextStart int64, pending bool, readErr error) {

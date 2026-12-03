@@ -20,6 +20,8 @@ const (
 	junitSkippedTag      = "skipped"
 	junitStatusAttr      = "status"
 	junitResultAttr      = "result"
+
+	verificationOutcomeFailed = "failed"
 )
 
 type VerificationFailure struct {
@@ -525,7 +527,7 @@ func finishJUnit(out VerificationResult, counts junitCounts, valid bool) Verific
 	if valid {
 		out.VerificationOutcome = "passed"
 		if counts.failed > 0 || counts.errors > 0 {
-			out.VerificationOutcome = "failed"
+			out.VerificationOutcome = verificationOutcomeFailed
 		}
 	}
 	return out

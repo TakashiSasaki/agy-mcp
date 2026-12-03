@@ -290,7 +290,7 @@ func (p *goVerificationParser) finish() VerificationResult {
 	}
 	out := finishJUnit(p.out, p.counts, p.valid)
 	if out.Complete && out.PackageFailures > 0 {
-		out.VerificationOutcome = "failed"
+		out.VerificationOutcome = verificationOutcomeFailed
 	}
 	return out
 }

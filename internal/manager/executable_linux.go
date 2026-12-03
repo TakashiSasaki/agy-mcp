@@ -25,13 +25,13 @@ func inspectExecutableState(executable func() (string, error), stat func(string)
 	}
 	installed, err := stat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return "missing", "The running executable's path is missing. Restore the installation before reconnecting this MCP server."
+		return executableStateMissing, "The running executable's path is missing. Restore the installation before reconnecting this MCP server."
 	}
 	if err != nil || !installed.Mode().IsRegular() {
 		return executableStateUnknown, ""
 	}
 	if !os.SameFile(running, installed) {
-		return "replaced", "The running executable differs from its installed path. Reconnect this MCP server to load the replacement."
+		return executableStateReplaced, "The running executable differs from its installed path. Reconnect this MCP server to load the replacement."
 	}
-	return "current", ""
+	return executableStateCurrent, ""
 }

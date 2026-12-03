@@ -92,11 +92,7 @@ func (m *Manager) acquireCloudGate(budget time.Duration) (*os.File, time.Duratio
 		if remaining <= 0 {
 			return nil, elapsed, nil
 		}
-		sleep := backoff + rand.N(maxJitter)
-		if sleep > remaining {
-			sleep = remaining
-		}
-		time.Sleep(sleep)
+		time.Sleep(min(backoff+rand.N(maxJitter), remaining))
 		gate, err = m.tryCloudLock(cloudGateName)
 		if err != nil || gate != nil {
 			return gate, time.Since(start), err
@@ -165,7 +161,7 @@ func (m *Manager) verifyCloudWorker(agy string) error {
 	workerExe, err := os.Stat(fmt.Sprintf("/proc/%d/exe", w.PID))
 	if err != nil || !os.SameFile(exe, workerExe) {
 		state, _ := executableState()
-		if state == "replaced" || state == "missing" {
+		if state == executableStateReplaced || state == executableStateMissing {
 			return fmt.Errorf("sync worker and MCP server must run the same installed binary (this MCP server is running a %s executable; restart this transport or reconnect)", state)
 		}
 		return fmt.Errorf("sync worker and MCP server must run the same installed binary (sync worker PID %d differs from this server; restart agy-mcp-sync.service and all MCP transports together)", w.PID)

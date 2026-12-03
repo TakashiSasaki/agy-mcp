@@ -438,53 +438,57 @@ func reconcileProgressFromEvents(dir string, hasProgress bool, st *Status) {
 		if json.Unmarshal(rec.Event, &ev) != nil || ev.Kind == "" {
 			continue
 		}
-		if st.ConversationID == "" {
-			if cid := ev.ConversationIDOf(); cid != "" {
-				st.ConversationID = cid
+		haveStep = applyJournalProgress(st, ev, rec.ObservedAt, haveStep)
+	}
+}
+
+func applyJournalProgress(st *Status, ev streamjson.Event, observedAt time.Time, haveStep bool) bool {
+	if st.ConversationID == "" {
+		st.ConversationID = ev.ConversationIDOf()
+	}
+	newerObservation := !observedAt.IsZero() && observedAt.After(st.ProgressUpdatedAt)
+	switch ev.Kind {
+	case streamjson.EventInit:
+		if ev.Init != nil && ev.Init.Model != "" && st.SelectedModel == "" {
+			st.SelectedModel = ev.Init.Model
+			st.SelectedModelSource = ModelSourceCLIInit
+		}
+	case streamjson.EventStepUpdate:
+		su := ev.StepUpdate
+		if su == nil {
+			return haveStep
+		}
+		if em := su.EffectiveModelOf(); em != "" && st.EffectiveModel == nil {
+			st.EffectiveModel = new(em)
+			st.EffectiveModelSource = ModelSourceCLIStep
+		}
+		// Advance progress whenever this step is strictly ahead of what
+		// progress.json recorded, or is a newer heartbeat on the same step.
+		newerStep := !haveStep || su.StepIndex > st.StepIndex
+		newerBeat := su.StepIndex == st.StepIndex && newerObservation
+		if newerStep || newerBeat {
+			st.StepIndex = su.StepIndex
+			st.StepType = su.StepType
+			if tn := su.ToolNameOf(); tn != "" {
+				st.ToolName = tn
+			}
+			if newerObservation {
+				st.ProgressUpdatedAt = observedAt.UTC()
+			}
+			haveStep = true
+		}
+	case streamjson.EventResult:
+		if ev.Result != nil {
+			if em := ev.Result.EffectiveModelOf(); em != "" {
+				st.EffectiveModel = new(em)
+				st.EffectiveModelSource = ModelSourceCLIResult
 			}
 		}
-		switch ev.Kind {
-		case streamjson.EventInit:
-			if ev.Init != nil && ev.Init.Model != "" && st.SelectedModel == "" {
-				st.SelectedModel = ev.Init.Model
-				st.SelectedModelSource = ModelSourceCLIInit
-			}
-		case streamjson.EventStepUpdate:
-			su := ev.StepUpdate
-			if su == nil {
-				continue
-			}
-			if em := su.EffectiveModelOf(); em != "" && st.EffectiveModel == nil {
-				st.EffectiveModel = new(em)
-				st.EffectiveModelSource = ModelSourceCLIStep
-			}
-			// Advance progress whenever this step is strictly ahead of what
-			// progress.json recorded, or is a newer heartbeat on the same step.
-			newerStep := !haveStep || su.StepIndex > st.StepIndex
-			newerBeat := su.StepIndex == st.StepIndex && !rec.ObservedAt.IsZero() && rec.ObservedAt.After(st.ProgressUpdatedAt)
-			if newerStep || newerBeat {
-				st.StepIndex = su.StepIndex
-				st.StepType = su.StepType
-				if tn := su.ToolNameOf(); tn != "" {
-					st.ToolName = tn
-				}
-				if !rec.ObservedAt.IsZero() && rec.ObservedAt.After(st.ProgressUpdatedAt) {
-					st.ProgressUpdatedAt = rec.ObservedAt.UTC()
-				}
-				haveStep = true
-			}
-		case streamjson.EventResult:
-			if ev.Result != nil {
-				if em := ev.Result.EffectiveModelOf(); em != "" {
-					st.EffectiveModel = new(em)
-					st.EffectiveModelSource = ModelSourceCLIResult
-				}
-			}
-			if !rec.ObservedAt.IsZero() && rec.ObservedAt.After(st.ProgressUpdatedAt) {
-				st.ProgressUpdatedAt = rec.ObservedAt.UTC()
-			}
+		if newerObservation {
+			st.ProgressUpdatedAt = observedAt.UTC()
 		}
 	}
+	return haveStep
 }
 
 // A collector may detach the job after Status loaded its metadata. The live

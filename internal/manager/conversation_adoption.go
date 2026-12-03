@@ -373,7 +373,7 @@ func (m *Manager) resolveProjectTarget(query, current string) (*ProjectInfo, err
 	}
 	var best *ProjectInfo
 	bestRank := 0
-	var matches []*ProjectInfo
+	matches := make([]*ProjectInfo, 0, 2)
 	seenMatch := make(map[string]bool)
 	for _, project := range projects {
 		if !project.IsCloudSynced {
@@ -393,7 +393,7 @@ func (m *Manager) resolveProjectTarget(query, current string) (*ProjectInfo, err
 		switch {
 		case rank > bestRank:
 			best, bestRank = project, rank
-			matches = []*ProjectInfo{project}
+			matches = append(matches[:0], project)
 			clear(seenMatch)
 			seenMatch[project.ID] = true
 		case rank == bestRank && !seenMatch[project.ID]:
@@ -428,7 +428,8 @@ func (m *Manager) resolveProjectTarget(query, current string) (*ProjectInfo, err
 			return strings.Compare(a.ID, b.ID)
 		})
 		parts := make([]string, 0, len(candidates))
-		for _, c := range candidates {
+		for i := range candidates {
+			c := &candidates[i]
 			if c.LastActiveTime != "" {
 				parts = append(parts, fmt.Sprintf("%s (%s, %d conversations, last active %s)", c.ID, c.Root, c.ConversationCount, c.LastActiveTime))
 			} else {

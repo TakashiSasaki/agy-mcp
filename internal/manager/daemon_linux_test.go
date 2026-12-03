@@ -13,12 +13,28 @@ import (
 )
 
 func TestParseSystemdDaemonShow(t *testing.T) {
-	raw := "MainPID=722577\n" +
-		"ExecStart={ path=/home/ubuntu/.local/opt/agy/managed/current/agy ; argv[]=/home/ubuntu/.local/opt/agy/managed/current/agy remote-control serve ; ignore_errors=no }\n" +
-		"ActiveState=active\n"
-	active, pid, execPath := parseSystemdDaemonShow(raw)
-	if active != "active" || pid != 722577 || execPath != "/home/ubuntu/.local/opt/agy/managed/current/agy" {
-		t.Fatalf("parseSystemdDaemonShow = (%q, %d, %q)", active, pid, execPath)
+	for _, tc := range []struct {
+		name, raw, path string
+	}{
+		{
+			name: "systemd output",
+			raw: "MainPID=722577\n" +
+				"ExecStart={ path=/home/ubuntu/.local/opt/agy/managed/current/agy ; argv[]=/home/ubuntu/.local/opt/agy/managed/current/agy remote-control serve ; ignore_errors=no }\n" +
+				"ActiveState=active\n",
+			path: "/home/ubuntu/.local/opt/agy/managed/current/agy",
+		},
+		{
+			name: "leading whitespace and unterminated last line",
+			raw:  "MainPID=722577\r\n \tExecStart={ path=/test/current bin/agy}\r\nActiveState=active",
+			path: "/test/current bin/agy",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			active, pid, execPath := parseSystemdDaemonShow(tc.raw)
+			if active != "active" || pid != 722577 || execPath != tc.path {
+				t.Fatalf("parseSystemdDaemonShow = (%q, %d, %q), want (active, 722577, %q)", active, pid, execPath, tc.path)
+			}
+		})
 	}
 }
 
