@@ -270,7 +270,7 @@ func checkStagedAdoption(ctx context.Context, tx *sql.Tx, record *adoptionRecord
 	}
 	pinned := guard.revision
 	if steps != pinned.Steps || record.revision.steps > pinned.Steps ||
-		(record.revision.steps == pinned.Steps && record.revision.modified.After(pinned.Modified)) {
+		(record.revision.steps == pinned.Steps && (record.revision.modified.IsZero() || record.revision.modified.After(pinned.Modified))) {
 		return errAdoptionBindingChanged
 	}
 	fields, err := protohelper.ParseFields(record.raw)

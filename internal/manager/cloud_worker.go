@@ -170,13 +170,15 @@ func (m *Manager) reconcileCloudJobs(ctx context.Context, jobs []cloudJob, expli
 				continue
 			}
 		}
-		if snapshotErr == nil && cloudSnapshotsMatch(job.receipt.ConversationID, job.target(), cli, daemon) {
+		id, target := job.receipt.ConversationID, job.target()
+		if snapshotErr == nil && cloudSnapshotsMatch(id, target, cli, daemon) {
 			if err := m.confirmCloudJob(job); err != nil {
 				return nil, err
 			}
 			continue
 		}
-		if job.staged() && newestStaged[job.receipt.ConversationID] == job.meta.ID {
+		if snapshotErr == nil && job.staged() && newestStaged[id] == job.meta.ID &&
+			!snapshotSupersedesStagedBinding(cli[id], target) && !snapshotSupersedesStagedBinding(daemon[id], target) {
 			m.verifyAndRepairStagedDrift(ctx, job, explicit)
 		}
 		if job.receipt.State != jobstore.CloudPending || job.receipt.Reason != cloudManualRefresh {
@@ -331,6 +333,23 @@ func cloudSnapshotsMatch(id string, target daemonConversation, cli, daemon map[s
 	return cloudMatches(daemon[id], target) && (!exists || cloudMatches(cached, target))
 }
 
+// The newest observed snapshot can carry an edit without additional steps.
+// A conflicting binding at an indistinguishable revision also makes repair
+// unsafe, while an older snapshot is compatible with normal sync lag.
+func snapshotSupersedesStagedBinding(snapshot, target daemonConversation) bool {
+	if snapshot.revision.steps != target.revision.steps {
+		return snapshot.revision.steps > target.revision.steps
+	}
+	if snapshot.revision.modified.After(target.revision.modified) {
+		return true
+	}
+	if !snapshot.revision.modified.IsZero() && snapshot.revision.modified.Before(target.revision.modified) {
+		return false
+	}
+	return !repairableProjectBinding(snapshot.project, target.project) ||
+		snapshot.title != "" && snapshot.title != target.title
+}
+
 func (m *Manager) confirmCloudJob(job *cloudJob) error {
 	if err := job.write(jobstore.CloudConfirmed, "", m.now()); err != nil {
 		return err
@@ -376,6 +395,10 @@ func (m *Manager) cloudRefreshTargets(ctx context.Context, batch []cloudJob) (ma
 			target.title = local.title
 		}
 		target.revision = conversationRevision{modified: local.revision.Modified, steps: local.revision.Steps}
+		if local.title == "" &&
+			(snapshotSupersedesStagedBinding(cli[id], target) || snapshotSupersedesStagedBinding(daemon[id], target)) {
+			return nil, fmt.Errorf("Remote Control snapshots disagree with latest local metadata for conversation %s", id)
+		}
 		targets[id] = target
 	}
 	return targets, nil

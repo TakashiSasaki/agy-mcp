@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -426,6 +427,39 @@ func TestStagedRepairPreservesExistingAnnotationTitle(t *testing.T) {
 	assertStagedSummary(t, db, cid, defaultCLIProjectID, "")
 	if raw, err := os.ReadFile(path); err != nil || string(raw) != annotation {
 		t.Fatalf("staged repair changed annotation: %q, %v", raw, err)
+	}
+}
+
+// Without the snapshot check, an older receipt can restore a stale title
+// after a rename that kept the trajectory's step count unchanged.
+func TestStagedRepairHonorsCurrentSnapshots(t *testing.T) {
+	for _, tc := range []struct {
+		file    string
+		advance time.Duration
+	}{
+		{file: daemonSummariesFile, advance: time.Minute},
+		{file: cliSummariesFile},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			const cid = "conv-snapshot-title"
+			m, db, dir := stagedDriftFixture(t, cid, defaultCLIProjectID, "", "IDLE", 0)
+			rev := conversationRevision{steps: 1, modified: m.now().Add(tc.advance)}
+			path := filepath.Join(m.cfg.StateDir, tc.file)
+			if err := os.WriteFile(path, testDaemonConversation(cid, workerTestProject, "Current title", rev), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			reconcileStagedTestJobs(t, m, false)
+			assertStagedSummary(t, db, cid, defaultCLIProjectID, "")
+			requireCloudReceipt(t, dir, jobstore.CloudPending, cloudManualRefresh, 1)
+
+			out, err := m.restartPendingCloudJobs(t.Context(), false, true, nil)
+			if err == nil || !strings.Contains(err.Error(), "snapshots disagree with latest local metadata") {
+				t.Fatalf("explicit refresh did not reject the conflicting title: %+v, %v", out, err)
+			}
+			assertStagedSummary(t, db, cid, defaultCLIProjectID, "")
+			requireCloudReceipt(t, dir, jobstore.CloudPending, cloudManualRefresh, 1)
+		})
 	}
 }
 

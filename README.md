@@ -485,7 +485,9 @@ the call restarted the daemon and observed the updated summary.
 For pending MCP jobs, call `agy_restart_sync_daemon` when the operator requests
 a refresh. When idle, it restarts once for the batch and returns
 `daemon_restarted`, `confirmed_jobs` and `pending_jobs`. A newer revision
-can cover several jobs on the same conversation. The host command
+can cover several jobs on the same conversation. If a local title is empty and
+a current snapshot conflicts with the staged binding, the refresh returns an
+error before restarting. The host command
 `agy-mcp sync-refresh` performs the same operation.
 
 See [AGY conversation adoption and Remote Control summaries](docs/agy-conversation-adoption.md)
