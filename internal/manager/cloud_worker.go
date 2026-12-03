@@ -178,7 +178,7 @@ func (m *Manager) reconcileCloudJobs(ctx context.Context, jobs []cloudJob, expli
 			continue
 		}
 		if snapshotErr == nil && job.staged() && newestStaged[id] == job.meta.ID &&
-			!snapshotSupersedesStagedBinding(cli[id], target) && !snapshotSupersedesStagedBinding(daemon[id], target) {
+			!snapshotBlocksStagedBinding(cli[id], target, true) && !snapshotBlocksStagedBinding(daemon[id], target, true) {
 			m.verifyAndRepairStagedDrift(ctx, job, explicit)
 		}
 		if job.receipt.State != jobstore.CloudPending || job.receipt.Reason != cloudManualRefresh {
@@ -333,18 +333,17 @@ func cloudSnapshotsMatch(id string, target daemonConversation, cli, daemon map[s
 	return cloudMatches(daemon[id], target) && (!exists || cloudMatches(cached, target))
 }
 
-// The newest observed snapshot can carry an edit without additional steps.
-// A conflicting binding at an indistinguishable revision also makes repair
-// unsafe, while an older snapshot is compatible with normal sync lag.
-func snapshotSupersedesStagedBinding(snapshot, target daemonConversation) bool {
-	if snapshot.revision.steps != target.revision.steps {
-		return snapshot.revision.steps > target.revision.steps
-	}
-	if snapshot.revision.modified.After(target.revision.modified) {
-		return true
-	}
-	if !snapshot.revision.modified.IsZero() && snapshot.revision.modified.Before(target.revision.modified) {
+// A snapshot can carry an edit without additional steps. Periodic repair is
+// limited to its staged revision. Explicit refresh can use a newer snapshot
+// with a compatible binding. Old snapshots are normal sync lag.
+func snapshotBlocksStagedBinding(snapshot, target daemonConversation, requireSameRevision bool) bool {
+	current, staged := snapshot.revision, target.revision
+	if current.steps < staged.steps ||
+		(current.steps == staged.steps && !current.modified.IsZero() && current.modified.Before(staged.modified)) {
 		return false
+	}
+	if requireSameRevision && (current.steps > staged.steps || current.modified.After(staged.modified)) {
+		return true
 	}
 	return !repairableProjectBinding(snapshot.project, target.project) ||
 		snapshot.title != "" && snapshot.title != target.title
@@ -391,14 +390,16 @@ func (m *Manager) cloudRefreshTargets(ctx context.Context, batch []cloudJob) (ma
 		if err := m.checkCloudProjectMove(local, target.project); err != nil {
 			return nil, err
 		}
+		// When the local title is missing, its newer timestamp cannot
+		// establish freshness for a title still supplied by the receipt.
+		if local.title == "" &&
+			(snapshotBlocksStagedBinding(cli[id], target, false) || snapshotBlocksStagedBinding(daemon[id], target, false)) {
+			return nil, fmt.Errorf("cannot refresh conversation %s: Remote Control snapshots disagree with latest local metadata", id)
+		}
 		if local.title != "" && (local.revision.Steps > pinned.Steps || local.revision.Modified.After(pinned.Modified)) {
 			target.title = local.title
 		}
 		target.revision = conversationRevision{modified: local.revision.Modified, steps: local.revision.Steps}
-		if local.title == "" &&
-			(snapshotSupersedesStagedBinding(cli[id], target) || snapshotSupersedesStagedBinding(daemon[id], target)) {
-			return nil, fmt.Errorf("Remote Control snapshots disagree with latest local metadata for conversation %s", id)
-		}
 		targets[id] = target
 	}
 	return targets, nil

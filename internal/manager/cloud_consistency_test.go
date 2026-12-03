@@ -2,6 +2,7 @@ package manager
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -434,16 +435,29 @@ func TestStagedRepairPreservesExistingAnnotationTitle(t *testing.T) {
 // after a rename that kept the trajectory's step count unchanged.
 func TestStagedRepairHonorsCurrentSnapshots(t *testing.T) {
 	for _, tc := range []struct {
-		file    string
-		advance time.Duration
+		name, file      string
+		snapshotAdvance time.Duration
+		summaryAdvance  time.Duration
 	}{
-		{file: daemonSummariesFile, advance: time.Minute},
-		{file: cliSummariesFile},
+		{name: "newer daemon snapshot", file: daemonSummariesFile, snapshotAdvance: time.Minute},
+		{name: "conflicting CLI snapshot at the pinned revision", file: cliSummariesFile},
+		{name: "blank summary newer than the conflicting snapshot", file: cliSummariesFile,
+			snapshotAdvance: time.Minute, summaryAdvance: 2 * time.Minute},
 	} {
-		t.Run(tc.file, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			const cid = "conv-snapshot-title"
 			m, db, dir := stagedDriftFixture(t, cid, defaultCLIProjectID, "", "IDLE", 0)
-			rev := conversationRevision{steps: 1, modified: m.now().Add(tc.advance)}
+			m.restartDaemonCmd = func(context.Context, func(context.Context) error) (bool, error) {
+				t.Fatal("conflicting snapshot reached daemon restart")
+				return false, nil
+			}
+			if tc.summaryAdvance != 0 {
+				modified := m.now().Add(tc.summaryAdvance).Format(time.RFC3339Nano)
+				if _, err := db.Exec("UPDATE conversation_summaries SET last_modified_time = ? WHERE conversation_id = ?", modified, cid); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rev := conversationRevision{steps: 1, modified: m.now().Add(tc.snapshotAdvance)}
 			path := filepath.Join(m.cfg.StateDir, tc.file)
 			if err := os.WriteFile(path, testDaemonConversation(cid, workerTestProject, "Current title", rev), 0o600); err != nil {
 				t.Fatal(err)
@@ -460,6 +474,30 @@ func TestStagedRepairHonorsCurrentSnapshots(t *testing.T) {
 			assertStagedSummary(t, db, cid, defaultCLIProjectID, "")
 			requireCloudReceipt(t, dir, jobstore.CloudPending, cloudManualRefresh, 1)
 		})
+	}
+}
+
+// Requiring the receipt's exact revision at explicit preflight would block a
+// normal refresh even when the newer snapshot corroborates the staged title.
+func TestCloudRefreshTargetsAcceptsCompatibleNewerSnapshot(t *testing.T) {
+	const cid = "conv-compatible-snapshot"
+	m, _, _ := stagedDriftFixture(t, cid, defaultCLIProjectID, "", "IDLE", 0)
+	rev := conversationRevision{steps: 1, modified: m.now().Add(time.Minute)}
+	path := filepath.Join(m.cfg.StateDir, daemonSummariesFile)
+	if err := os.WriteFile(path, testDaemonConversation(cid, workerTestProject, "Target Title", rev), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jobs, _, err := m.cloudJobs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets, err := m.cloudRefreshTargets(t.Context(), jobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := daemonConversation{project: workerTestProject, title: "Target Title", revision: rev}
+	if got := targets[cid]; !got.matches(want) || !want.matches(got) {
+		t.Fatalf("explicit target = %+v, want %+v", got, want)
 	}
 }
 
