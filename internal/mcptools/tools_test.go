@@ -1007,3 +1007,57 @@ func structMap(t *testing.T, sc any) map[string]any {
 	}
 	return m
 }
+
+func TestStatusOutputLocalBinding(t *testing.T) {
+	t.Parallel()
+	yes, no := true, false
+
+	matched := toStatusOutput(manager.Status{
+		State:                manager.StateDone,
+		CloudProjectID:       "proj-1",
+		LocalProjectID:       "proj-1",
+		LocalBindingVerified: &yes,
+		CloudSyncState:       "pending",
+	})
+	b, err := json.Marshal(matched)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"cloud_project_id":"proj-1"`, `"local_project_id":"proj-1"`, `"local_binding_verified":true`, `"cloud_sync_state":"pending"`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("matched wire output missing %s: %s", want, b)
+		}
+	}
+
+	mismatched := toStatusOutput(manager.Status{
+		State:                manager.StateDone,
+		CloudProjectID:       "proj-1",
+		LocalProjectID:       "default-cli-project",
+		LocalBindingVerified: &no,
+		CloudSyncState:       "pending",
+	})
+	b, err = json.Marshal(mismatched)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"local_project_id":"default-cli-project"`, `"local_binding_verified":false`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("mismatched wire output missing %s: %s", want, b)
+		}
+	}
+
+	unreadable := toStatusOutput(manager.Status{
+		State:          manager.StateDone,
+		CloudProjectID: "proj-1",
+		CloudSyncState: "pending",
+	})
+	b, err = json.Marshal(unreadable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{`"local_project_id"`, `"local_binding_verified"`} {
+		if strings.Contains(string(b), bad) {
+			t.Errorf("unreadable wire output must omit %s: %s", bad, b)
+		}
+	}
+}

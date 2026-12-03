@@ -42,6 +42,8 @@ type Manager struct {
 	conversationsDBPath string     // path to conversation_summaries.db; injectable for tests
 	daemonRestartMu     sync.Mutex
 	lastDaemonRestart   time.Time
+	cloudDriftMu        sync.Mutex
+	cloudDriftCooldown  map[string]time.Time
 	restartDaemonCmd    func(context.Context, func(context.Context) error) (bool, error)
 	admitMu             sync.Mutex
 	idemMu              sync.Mutex
@@ -784,6 +786,9 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		return Job{}, err
 	}
 	defer releaseLaunch()
+	if cloud != nil && cloud.ProjectID != "" {
+		args = buildAgyArgsWithProject(req, cloud.ProjectID)
+	}
 
 	// Serialize shared-store admission across sibling agy-mcp processes so
 	// live-job cap, conversation busy, workspace lock checks, and durable PID
@@ -1360,6 +1365,7 @@ const (
 	sandboxFlag                    = "--sandbox"
 	addDirFlag                     = "--add-dir"
 	conversationFlag               = "--conversation"
+	projectFlag                    = "--project"
 	jsonSchemaFlag                 = "--json-schema"
 	promptFlag                     = "-p"
 	outputFormatFlag               = "--output-format"
@@ -1397,7 +1403,20 @@ func workspaceDirs(req StartRequest) []string {
 	return append(dirs, req.Dirs...)
 }
 
+func validProjectFlagValue(id string) bool {
+	if id == "" || strings.HasPrefix(id, "-") || !utf8.ValidString(id) {
+		return false
+	}
+	return strings.IndexFunc(id, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) < 0
+}
+
 func buildAgyArgs(req StartRequest) []string {
+	return buildAgyArgsWithProject(req, "")
+}
+
+func buildAgyArgsWithProject(req StartRequest, resolvedProjectID string) []string {
 	args := []string{
 		dangerouslySkipPermissionsFlag,
 		printTimeoutFlag, req.Timeout.String(),
@@ -1438,6 +1457,10 @@ func buildAgyArgs(req StartRequest) []string {
 	}
 	if req.ConversationID != "" {
 		args = append(args, conversationFlag, req.ConversationID)
+	} else if validProjectFlagValue(resolvedProjectID) {
+		// Pass --project only for new cloud-scoped conversations; resumed or
+		// continued sessions keep --conversation without --project.
+		args = append(args, projectFlag, resolvedProjectID)
 	}
 	if req.JSONSchema != "" {
 		args = append(args, jsonSchemaFlag, req.JSONSchema)

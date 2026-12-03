@@ -2,6 +2,7 @@ package manager
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -145,11 +146,13 @@ type Status struct {
 	// that its sign-in expired (issue #214). It never changes State,
 	// FailureReason or Error; the tool layer turns it into recovery advice. Set
 	// only alongside StateFailed and ReasonAgyError.
-	SignInRequired  bool
-	ConversationID  string
-	CloudProjectID  string
-	CloudSyncState  string
-	CloudSyncReason string
+	SignInRequired       bool
+	ConversationID       string
+	CloudProjectID       string
+	LocalProjectID       string
+	LocalBindingVerified *bool
+	CloudSyncState       string
+	CloudSyncReason      string
 	// Model is the legacy model id agy-mcp resolved for this run and persisted to
 	// meta: the request's model, or AGY_MCP_DEFAULT_MODEL when none was given,
 	// reduced to the id column (see modelID). Empty when neither was set, meaning
@@ -232,6 +235,33 @@ type Status struct {
 
 // Status derives a job's status from the on-disk store.
 func (m *Manager) Status(id string) (Status, error) {
+	st, err := m.deriveStatus(id)
+	if err != nil {
+		return Status{}, err
+	}
+	m.observeLocalBinding(&st)
+	return st, nil
+}
+
+func (m *Manager) observeLocalBinding(st *Status) {
+	if st.CloudProjectID == "" || st.ConversationID == "" || m.conversationsDBPath == "" {
+		return
+	}
+	if !adoptionConversationID.MatchString(st.ConversationID) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	projectID, _, _, ok := m.readSummaryBinding(ctx, st.ConversationID)
+	if !ok {
+		return
+	}
+	st.LocalProjectID = projectID
+	verified := projectID == st.CloudProjectID
+	st.LocalBindingVerified = &verified
+}
+
+func (m *Manager) deriveStatus(id string) (Status, error) {
 	meta, err := m.store.Load(id)
 	if err != nil {
 		return Status{}, err

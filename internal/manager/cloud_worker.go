@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -13,7 +14,11 @@ import (
 	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
 )
 
-const cloudPollInterval = 2 * time.Second
+const (
+	cloudPollInterval        = 2 * time.Second
+	cloudDriftCheckCooldown  = 30 * time.Second
+	cloudDriftRepairCooldown = 60 * time.Second
+)
 
 // RunCloudSyncWorker reconciles the shared job store independently of MCP
 // connections. The profile lease allows one worker even if another job store
@@ -134,6 +139,7 @@ func (m *Manager) reconcileCloudJobs(ctx context.Context, jobs []cloudJob, expli
 	}
 
 	batch := make([]cloudJob, 0, len(jobs))
+	seenStaged := make(map[string]bool)
 	for i := range jobs {
 		job := &jobs[i]
 		if !job.staged() {
@@ -149,6 +155,9 @@ func (m *Manager) reconcileCloudJobs(ctx context.Context, jobs []cloudJob, expli
 			if !ready {
 				continue
 			}
+		} else if !seenStaged[job.receipt.ConversationID] {
+			seenStaged[job.receipt.ConversationID] = true
+			m.verifyAndRepairStagedDrift(ctx, job, explicit)
 		}
 		if snapshotErr == nil && cloudSnapshotsMatch(job.receipt.ConversationID, job.target(), cli, daemon) {
 			if err := m.confirmCloudJob(job); err != nil {
@@ -171,6 +180,94 @@ func summaryReadError(err error) error {
 		return nil
 	}
 	return err
+}
+
+// verifyAndRepairStagedDrift performs a rate-limited, read-only check of
+// conversation_summaries.db for an already-staged idle job and narrowly repairs
+// clear summary reverts (project_id='default-cli-project'/empty or empty title)
+// via persistAdoption without restarting the daemon or rewriting receipts.
+func (m *Manager) verifyAndRepairStagedDrift(ctx context.Context, job *cloudJob, explicit bool) {
+	cid := job.receipt.ConversationID
+	if !adoptionConversationID.MatchString(cid) || m.conversationsDBPath == "" {
+		return
+	}
+	now := m.now()
+	m.cloudDriftMu.Lock()
+	if !explicit {
+		if until, ok := m.cloudDriftCooldown[cid]; ok && now.Before(until) {
+			m.cloudDriftMu.Unlock()
+			return
+		}
+	}
+	if m.cloudDriftCooldown == nil {
+		m.cloudDriftCooldown = make(map[string]time.Time)
+	}
+	m.cloudDriftCooldown[cid] = now.Add(cloudDriftCheckCooldown)
+	m.cloudDriftMu.Unlock()
+
+	live, err := m.conversationLive(cid)
+	if err != nil || live {
+		return
+	}
+	currentProject, currentTitle, active, ok := m.readSummaryBinding(ctx, cid)
+	if !ok || active {
+		return
+	}
+
+	targetProject := job.meta.Cloud.ProjectID
+	targetTitle := job.receipt.Title
+	// Never overwrite a conversation the user intentionally moved to another project.
+	if currentProject != "" && currentProject != "default-cli-project" && currentProject != targetProject {
+		return
+	}
+	needsProjectRepair := (currentProject == "default-cli-project" || currentProject == "") &&
+		targetProject != "" && targetProject != "default-cli-project"
+	needsTitleRepair := currentTitle == "" && targetTitle != ""
+	if !needsProjectRepair && !needsTitleRepair {
+		return
+	}
+
+	m.cloudDriftMu.Lock()
+	m.cloudDriftCooldown[cid] = m.now().Add(cloudDriftRepairCooldown)
+	m.cloudDriftMu.Unlock()
+
+	repairTitle := currentTitle
+	if needsTitleRepair {
+		repairTitle = targetTitle
+	}
+	repairCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := m.persistAdoption(repairCtx, m.conversationsDBPath, AdoptConversationInput{
+		ConversationID: cid,
+		Project:        targetProject,
+		Title:          repairTitle,
+	}); err != nil {
+		if !errors.Is(err, errConversationActive) {
+			log.Printf("cloud sync staged drift repair skipped for conversation %s: %v", cid, err)
+		}
+		return
+	}
+	log.Printf("cloud sync repaired staged summary drift for conversation %s (project=%s)", cid, targetProject)
+}
+
+func (m *Manager) readSummaryBinding(ctx context.Context, cid string) (projectID, title string, active, ok bool) {
+	if err := checkAdoptionDB(m.conversationsDBPath); err != nil {
+		return "", "", false, false
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	db, err := sql.Open("sqlite", conversationDBURI(m.conversationsDBPath, "ro")+"&_pragma=busy_timeout%28500%29")
+	if err != nil {
+		return "", "", false, false
+	}
+	defer func() { _ = db.Close() }()
+	err = db.QueryRowContext(readCtx, `SELECT COALESCE(project_id, ''), COALESCE(title, ''),
+		COALESCE(not_fully_idle != 0 OR status IN ('CASCADE_RUN_STATUS_RUNNING', 'RUNNING'), 0)
+		FROM conversation_summaries WHERE conversation_id = ?`, cid).Scan(&projectID, &title, &active)
+	if err != nil {
+		return "", "", false, false
+	}
+	return projectID, title, active, true
 }
 
 func cloudSnapshotsMatch(id string, target daemonConversation, cli, daemon map[string]daemonConversation) bool {
