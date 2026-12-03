@@ -600,7 +600,8 @@ func (m *Manager) findIdempotentJob(req StartRequest, args []string) (Job, bool,
 			return Job{}, false, fmt.Errorf("read job %s status for idempotency_key %q: %w", id, req.IdempotencyKey, err)
 		}
 		return Job{ID: id, ConversationID: st.ConversationID, State: st.State,
-			CloudProjectID: st.CloudProjectID, CloudSyncState: st.CloudSyncState}, true, nil
+			CloudProjectID: st.CloudProjectID, CloudSyncState: st.CloudSyncState,
+			CwdOutsideProjectRoot: st.CwdOutsideProjectRoot, CwdWarning: st.CwdWarning}, true, nil
 	}
 	return Job{}, false, scanErr
 }

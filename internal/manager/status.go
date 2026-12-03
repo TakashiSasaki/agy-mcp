@@ -236,26 +236,29 @@ type Status struct {
 	ToolName string
 }
 
-// Status derives a job's status from the on-disk store.
+// Status derives a job's status from the on-disk store without querying
+// conversation_summaries.db so hot polling and list paths never stall on SQLite.
 func (m *Manager) Status(id string) (Status, error) {
-	st, err := m.deriveStatus(id)
-	if err != nil {
-		return Status{}, err
-	}
-	m.observeLocalBinding(&st)
-	return st, nil
+	return m.deriveStatus(id)
 }
 
-func (m *Manager) observeLocalBinding(st *Status) {
-	if st.CloudProjectID == "" || st.ConversationID == "" || m.conversationsDBPath == "" {
+// ObserveLocalBindingForResponse enriches a status snapshot with the current
+// local project binding from conversation_summaries.db at user-facing MCP
+// response boundaries. It uses a short bounded read and leaves
+// LocalProjectID/LocalBindingVerified unset (unknown) on any error or lock.
+func (m *Manager) ObserveLocalBindingForResponse(ctx context.Context, st *Status) {
+	if st == nil || st.CloudProjectID == "" || st.ConversationID == "" || m.conversationsDBPath == "" {
 		return
 	}
 	if !adoptionConversationID.MatchString(st.ConversationID) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
-	projectID, _, _, ok := m.readSummaryBinding(ctx, st.ConversationID)
+	projectID, _, _, ok := m.readSummaryBinding(readCtx, st.ConversationID)
 	if !ok {
 		return
 	}
@@ -336,10 +339,7 @@ func (m *Manager) deriveStatus(id string) (Status, error) {
 			st.ExecutionTelemetry = &t
 		}
 	}
-	if readStderrNotices(dir).backgroundWaitObserved {
-		if st.ExecutionTelemetry == nil {
-			st.ExecutionTelemetry = &jobstore.ExecutionTelemetry{}
-		}
+	if readStderrNotices(dir).backgroundWaitObserved && st.ExecutionTelemetry != nil {
 		st.ExecutionTelemetry.BackgroundWaitObserved = true
 	}
 	reconcileProgressFromEvents(dir, hasProgress, &st)

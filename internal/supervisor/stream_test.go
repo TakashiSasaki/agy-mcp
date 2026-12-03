@@ -250,12 +250,14 @@ func TestPersistWritesNoResultFileWhenNoneReached(t *testing.T) {
 func TestConsumeStreamRecordsSafeTelemetryWithoutSecrets(t *testing.T) {
 	dir := t.TempDir()
 	const secret = "SECRET_API_KEY_DO_NOT_PERSIST=sk-test-999"
+	const header = `Created At: 2026-12-03T03:51:39Z\nCompleted At: 2026-12-03T03:51:40Z\n`
 	stream := strings.Join([]string{
 		`{"event":"init","conversation_id":"conv-telemetry","init":{"model":"gemini-test"}}`,
 		`{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Checking "}}`,
 		`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"tests."}}`,
-		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","tool_name":"run_command","tool_info":{"name":"run_command","output":"` + secret + `\nCommand exited with code 0."}}}`,
-		`{"event":"step_update","step_update":{"step_index":3,"state":"DONE","tool_info":{"name":"run_command","output":"Command exited with code 2."}}}`,
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","tool_name":"run_command","tool_info":{"name":"run_command","output":"` + header + `Command exited with code 0.\n\nCommand output:\n` + secret + `\nCommand exited with code 1."}}}`,
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","tool_name":"run_command","tool_info":{"name":"run_command","output":"` + header + `Command exited with code 0.\n\nNo output from the command."}}}`,
+		`{"event":"step_update","step_update":{"step_index":3,"state":"DONE","tool_info":{"name":"run_command","output":"` + header + `Command exited with code 2.\n\nCommand output:\nCommand exited with code 0."}}}`,
 		`{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"Done."}}`,
 		`{"event":"result","result":{"conversation_id":"conv-telemetry","status":"SUCCESS","response":"Done."}}`,
 	}, "\n") + "\n"

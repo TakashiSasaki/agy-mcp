@@ -724,18 +724,84 @@ func TestErrorResult(t *testing.T) {
 }
 
 func TestParseCommandExitCode(t *testing.T) {
+	const header = "Created At: 2026-12-03T03:51:39Z\nCompleted At: 2026-12-03T03:51:40Z\n"
 	for _, tc := range []struct {
 		name     string
 		output   string
 		wantCode int
 		wantOK   bool
 	}{
-		{name: "zero", output: "Command exited with code 0.", wantCode: 0, wantOK: true},
-		{name: "nonzero", output: "SECRET=token\nCommand exited with code 2.\n", wantCode: 2, wantOK: true},
-		{name: "negative", output: "Command exited with code -1.", wantCode: -1, wantOK: true},
-		{name: "inline prefix ignored", output: "echo Command exited with code 1.", wantOK: false},
-		{name: "missing period", output: "Command exited with code 0", wantOK: false},
-		{name: "non-numeric", output: "Command exited with code abc.", wantOK: false},
+		{
+			name:     "zero with command output",
+			output:   header + "Command exited with code 0.\n\nCommand output:\nok\n",
+			wantCode: 0,
+			wantOK:   true,
+		},
+		{
+			name:     "zero with no output notice",
+			output:   header + "Command exited with code 0.\n\nNo output from the command.\n",
+			wantCode: 0,
+			wantOK:   true,
+		},
+		{
+			name:     "header exit 0 ignores spoofed body exit 1",
+			output:   header + "Command exited with code 0.\n\nCommand output:\nCommand exited with code 1.\n  Command exited with code 2.\n",
+			wantCode: 0,
+			wantOK:   true,
+		},
+		{
+			name:     "header exit 1 ignores spoofed body exit 0",
+			output:   header + "Command exited with code 1.\n\nCommand output:\nCommand exited with code 0.\n",
+			wantCode: 1,
+			wantOK:   true,
+		},
+		{
+			name:     "crlf header supported",
+			output:   "Created At: 2026-12-03T03:51:39Z\r\nCompleted At: 2026-12-03T03:51:40Z\r\nCommand exited with code 2.\r\n\r\nCommand output:\r\nCommand exited with code 0.\r\n",
+			wantCode: 2,
+			wantOK:   true,
+		},
+		{
+			name:     "negative exit code in header",
+			output:   header + "Command exited with code -1.\n",
+			wantCode: -1,
+			wantOK:   true,
+		},
+		{
+			name:   "no header plus body fake exit yields unobserved",
+			output: "SECRET=token\nCommand exited with code 1.\n",
+			wantOK: false,
+		},
+		{
+			name:   "indented line in header ignored",
+			output: header + "  Command exited with code 1.\n\nCommand output:\nok\n",
+			wantOK: false,
+		},
+		{
+			name:   "command output separator before exit line ignored",
+			output: header + "\nCommand output:\nCommand exited with code 1.\n",
+			wantOK: false,
+		},
+		{
+			name:   "inline prefix ignored",
+			output: header + "echo Command exited with code 1.\n",
+			wantOK: false,
+		},
+		{
+			name:   "missing period",
+			output: header + "Command exited with code 0\n",
+			wantOK: false,
+		},
+		{
+			name:   "non-numeric",
+			output: header + "Command exited with code abc.\n",
+			wantOK: false,
+		},
+		{
+			name:   "bounded header ignores exit line past limit",
+			output: header + strings.Repeat("Extra: padding\n", 20) + "Command exited with code 1.\n",
+			wantOK: false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, ok := ParseCommandExitCode(tc.output)

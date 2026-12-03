@@ -781,6 +781,7 @@ func newServerWithJobStarter(mgr *manager.Manager, logger *log.Logger, start fun
 		if err != nil {
 			return nil, statusResponse{}, err
 		}
+		mgr.ObserveLocalBindingForResponse(ctx, &st)
 		include := in.IncludeResult == nil || *in.IncludeResult
 		if include && st.State != manager.StateRunning {
 			markCollected(mgr, in.JobID)

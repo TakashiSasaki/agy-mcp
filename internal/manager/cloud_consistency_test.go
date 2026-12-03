@@ -3,12 +3,14 @@ package manager
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/tphakala/agy-mcp/v2/internal/config"
 	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
 )
 
@@ -296,12 +298,16 @@ func TestStatusObservedLocalBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Matching local binding.
+	// 1. Hot Status() must not read SQLite; ObserveLocalBindingForResponse enriches matching local binding.
 	testCloudTerminalJob(t, m, "job-match", cid, "Title")
 	st, err := m.Status("job-match")
 	if err != nil {
 		t.Fatal(err)
 	}
+	if st.LocalProjectID != "" || st.LocalBindingVerified != nil {
+		t.Fatalf("Status() must not read local binding DB, got (%q, %v)", st.LocalProjectID, st.LocalBindingVerified)
+	}
+	m.ObserveLocalBindingForResponse(t.Context(), &st)
 	if st.LocalProjectID != workerTestProject || st.LocalBindingVerified == nil || !*st.LocalBindingVerified {
 		t.Fatalf("matching binding = (%q, %v), want (%q, true)", st.LocalProjectID, st.LocalBindingVerified, workerTestProject)
 	}
@@ -314,6 +320,7 @@ func TestStatusObservedLocalBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.ObserveLocalBindingForResponse(t.Context(), &st)
 	if st.LocalProjectID != "default-cli-project" || st.LocalBindingVerified == nil || *st.LocalBindingVerified {
 		t.Fatalf("mismatched binding = (%q, %v), want (default-cli-project, false)", st.LocalProjectID, st.LocalBindingVerified)
 	}
@@ -327,6 +334,7 @@ func TestStatusObservedLocalBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.ObserveLocalBindingForResponse(t.Context(), &st)
 	if st.LocalProjectID != "" || st.LocalBindingVerified != nil {
 		t.Fatalf("missing DB = (%q, %v), want empty/nil", st.LocalProjectID, st.LocalBindingVerified)
 	}
@@ -348,6 +356,7 @@ func TestStatusObservedLocalBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.ObserveLocalBindingForResponse(t.Context(), &st)
 	if st.LocalProjectID != "" || st.LocalBindingVerified != nil {
 		t.Fatalf("non-cloud job = (%q, %v), want empty/nil", st.LocalProjectID, st.LocalBindingVerified)
 	}
@@ -365,5 +374,195 @@ func TestStatusObservedLocalBinding(t *testing.T) {
 	}
 	if err := os.WriteFile(filepath.Join(m.cfg.StateDir, "marker"), []byte("ok"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLocalBindingLockedSQLiteDoesNotStallHotPaths(t *testing.T) {
+	m, db := testCloudWorker(t)
+	now := time.Now().UTC()
+	const cid = "locked-binding-conv"
+	if _, err := db.Exec("INSERT INTO conversation_summaries VALUES (?, 'Title', 'Preview', 1, ?, 'IDLE', 0, ?)",
+		cid, now.Format(time.RFC3339Nano), workerTestProject); err != nil {
+		t.Fatal(err)
+	}
+
+	const totalJobs = 100
+	jobIDs64 := make([]string, 0, 64)
+	for i := range totalJobs {
+		id := fmt.Sprintf("locked-job-%03d", i)
+		testCloudTerminalJob(t, m, id, cid, "Title")
+		if i < 64 {
+			jobIDs64 = append(jobIDs64, id)
+		}
+	}
+
+	// Hold an exclusive SQLite lock on the synthetic DB so any unguarded reader blocks.
+	lockDB, err := sql.Open("sqlite", m.conversationsDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lockDB.Close() }()
+	if _, err := lockDB.Exec("BEGIN EXCLUSIVE"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = lockDB.Exec("ROLLBACK") }()
+
+	startList := time.Now()
+	page, err := m.ListJobs(JobQuery{Limit: totalJobs})
+	if err != nil {
+		t.Fatalf("ListJobs: %v", err)
+	}
+	if len(page.Jobs) != totalJobs {
+		t.Fatalf("ListJobs returned %d jobs, want %d", len(page.Jobs), totalJobs)
+	}
+	if elapsed := time.Since(startList); elapsed > 2*time.Second {
+		t.Fatalf("ListJobs stalled under SQLite lock: %v", elapsed)
+	}
+
+	startWait := time.Now()
+	res, err := m.WaitAny(t.Context(), jobIDs64, time.Now().Add(200*time.Millisecond), false, nil)
+	if err != nil {
+		t.Fatalf("WaitAny: %v", err)
+	}
+	if !res.Completed {
+		t.Fatal("expected WaitAny to return completed job")
+	}
+	if elapsed := time.Since(startWait); elapsed > 2*time.Second {
+		t.Fatalf("WaitAny 64-job poll stalled under SQLite lock: %v", elapsed)
+	}
+
+	startObs := time.Now()
+	st, err := m.Status(jobIDs64[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.ObserveLocalBindingForResponse(t.Context(), &st)
+	if elapsed := time.Since(startObs); elapsed > 500*time.Millisecond {
+		t.Fatalf("ObserveLocalBindingForResponse stalled under SQLite lock: %v", elapsed)
+	}
+	if st.LocalProjectID != "" || st.LocalBindingVerified != nil {
+		t.Fatalf("locked DB must leave local binding unknown/nil, got (%q, %v)", st.LocalProjectID, st.LocalBindingVerified)
+	}
+}
+
+func TestReconcileCloudJobsUsesNewestStagedRevisionAndCleansCooldown(t *testing.T) {
+	m, db := testCloudWorker(t)
+	now := time.Now().UTC()
+	const cid = "multi-staged-conv"
+	trajectory := testAdoptionTrajectory(t, m.cfg.StateDir, cid)
+	if _, err := trajectory.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY); INSERT INTO steps VALUES (0), (1), (2)"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert reverted summary so drift repair triggers.
+	if _, err := db.Exec("INSERT INTO conversation_summaries VALUES (?, '', 'Preview', 1, ?, 'IDLE', 0, 'default-cli-project')",
+		cid, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+
+	writeStaged := func(id, title string, steps int, started time.Time) {
+		t.Helper()
+		dir, err := m.store.Create(jobstore.Meta{
+			ID:             id,
+			ConversationID: cid,
+			StartedAt:      started,
+			Cloud:          &jobstore.CloudIntent{ProjectID: workerTestProject, Title: title},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.store.WriteExitCode(id, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := jobstore.WriteCloudSync(dir, jobstore.CloudSync{
+			State:          jobstore.CloudPending,
+			Reason:         cloudManualRefresh,
+			ConversationID: cid,
+			Title:          title,
+			Revision:       jobstore.CloudRevision{Modified: started, Steps: steps},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// "a-old" sorts before "z-new" in store.List(), but "z-new" has higher Steps.
+	writeStaged("a-old", "Old Title", 1, now.Add(-2*time.Minute))
+	writeStaged("z-new", "Newest Title", 3, now.Add(-1*time.Minute))
+
+	jobs, _, err := m.cloudJobs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.reconcileCloudJobs(t.Context(), jobs, false); err != nil {
+		t.Fatalf("reconcileCloudJobs: %v", err)
+	}
+
+	var gotProject, gotTitle string
+	if err := db.QueryRow("SELECT project_id, title FROM conversation_summaries WHERE conversation_id = ?", cid).Scan(&gotProject, &gotTitle); err != nil {
+		t.Fatal(err)
+	}
+	if gotProject != workerTestProject || gotTitle != "Newest Title" {
+		t.Fatalf("repaired summary = (%q, %q), want (%q, %q)", gotProject, gotTitle, workerTestProject, "Newest Title")
+	}
+
+	// Once snapshots match and confirmCloudJob runs, cooldown entry is removed.
+	snapshotDir := filepath.Dir(m.conversationsDBPath)
+	snap := testDaemonConversation(cid, workerTestProject, "Newest Title", conversationRevision{modified: now, steps: 3})
+	for _, name := range []string{cliSummariesFile, daemonSummariesFile} {
+		if err := os.WriteFile(filepath.Join(snapshotDir, name), snap, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	jobs, _, err = m.cloudJobs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.reconcileCloudJobs(t.Context(), jobs, false); err != nil {
+		t.Fatalf("reconcileCloudJobs confirm: %v", err)
+	}
+	m.cloudDriftMu.Lock()
+	_, stillPresent := m.cloudDriftCooldown[cid]
+	m.cloudDriftMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected cooldown entry for %s to be cleaned after confirmation", cid)
+	}
+}
+
+func TestFindIdempotentJobRestoresCwdOutsideProjectRootWarning(t *testing.T) {
+	m := New(config.Config{StateDir: t.TempDir()})
+	outside := t.TempDir()
+	req := StartRequest{
+		Prompt:         "hello",
+		Cwd:            outside,
+		IdempotencyKey: "idem-outside-warn",
+	}
+	args := buildAgyArgs(req)
+	dir, err := m.store.Create(jobstore.Meta{
+		ID:             "job-idem-outside",
+		IdempotencyKey: req.IdempotencyKey,
+		RequestKey:     requestKey(req),
+		Cwd:            outside,
+		ExecutionCwd:   outside,
+		PID:            -1,
+		StartedAt:      time.Now().UTC(),
+		Cloud: &jobstore.CloudIntent{
+			ProjectID:             workerTestProject,
+			CwdOutsideProjectRoot: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dir
+	if err := m.store.WriteExitCode("job-idem-outside", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	job, found, err := m.findIdempotentJob(req, args)
+	if err != nil || !found {
+		t.Fatalf("findIdempotentJob = (%+v, %v, %v), want found", job, found, err)
+	}
+	if !job.CwdOutsideProjectRoot || job.CwdWarning == "" {
+		t.Fatalf("expected CwdOutsideProjectRoot=true and non-empty CwdWarning on replay, got %+v", job)
 	}
 }

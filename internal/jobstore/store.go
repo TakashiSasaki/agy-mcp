@@ -105,13 +105,6 @@ func ExitCodePath(dir string) string { return filepath.Join(dir, ExitCodeFile) }
 func ProgressPath(dir string) string { return filepath.Join(dir, ProgressFile) }
 func ResultPath(dir string) string   { return filepath.Join(dir, ResultFile) }
 
-// Progress is the supervisor's running summary of a job's stream position. It
-// exists so the conversation id agy reports in its init event is readable by
-// the manager while the job is still running, and so a progress notification
-// can name the step the run is on.
-//
-// It is deliberately a separate file rather than a field on Meta. The manager
-// rewrites meta.json after spawning the supervisor (to record the supervisor
 // ExecutionTelemetry records factual, secret-free counters observed from agy's
 // stream-json events and stderr. Absent when unobserved (e.g. legacy jobs).
 type ExecutionTelemetry struct {

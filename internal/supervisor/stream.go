@@ -61,6 +61,7 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 	var prog jobstore.Progress
 	var telemetry jobstore.ExecutionTelemetry
 	seenAgentSteps := make(map[int]bool)
+	seenCommandSteps := make(map[int]bool)
 	stepUsages := make(map[int]streamjson.Usage)
 	for {
 		ev, raw, err := sr.NextRaw()
@@ -135,10 +136,13 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 					_, _ = io.WriteString(out, su.TextDelta)
 				}
 				if su.ToolNameOf() == "run_command" && su.State == streamjson.StateDone && su.ToolInfo != nil && su.ToolInfo.Output != "" {
-					if code, ok := streamjson.ParseCommandExitCode(su.ToolInfo.Output); ok {
-						telemetry.CommandExitObserved++
-						if code != 0 {
-							telemetry.NonzeroCommandExits++
+					if !seenCommandSteps[su.StepIndex] {
+						if code, ok := streamjson.ParseCommandExitCode(su.ToolInfo.Output); ok {
+							seenCommandSteps[su.StepIndex] = true
+							telemetry.CommandExitObserved++
+							if code != 0 {
+								telemetry.NonzeroCommandExits++
+							}
 						}
 					}
 				}

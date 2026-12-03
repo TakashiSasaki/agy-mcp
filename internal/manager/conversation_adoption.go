@@ -410,11 +410,8 @@ func (m *Manager) resolveProjectTarget(query, current string) (*ProjectInfo, err
 				}
 				return 1
 			}
-			if a.LastActiveTime != b.LastActiveTime {
-				if a.LastActiveTime > b.LastActiveTime {
-					return -1
-				}
-				return 1
+			if cmp := CompareProjectLastActiveDesc(a.LastActiveTime, b.LastActiveTime); cmp != 0 {
+				return cmp
 			}
 			if a.Root != b.Root {
 				return strings.Compare(a.Root, b.Root)

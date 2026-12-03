@@ -176,6 +176,7 @@ func registerWaitAny(s *toolServer, mgr *manager.Manager) {
 		}
 
 		if res.Completed {
+			mgr.ObserveLocalBindingForResponse(ctx, &res.Selected)
 			selectedID := res.Selected.JobID
 			if include && res.Selected.State != manager.StateRunning {
 				markCollected(mgr, selectedID)

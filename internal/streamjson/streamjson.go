@@ -97,12 +97,45 @@ type ToolInfo struct {
 	Output string `json:"output,omitempty"`
 }
 
-// ParseCommandExitCode conservatively extracts N from a line matching
-// "Command exited with code N." in run_command tool_info.output.
+const (
+	maxCommandHeaderBytes = 4096
+	maxCommandHeaderLines = 16
+)
+
+// ParseCommandExitCode conservatively extracts N from the trusted AGY
+// preamble before the "Command output:" separator in run_command
+// tool_info.output (MEASURED against agy 1.5.20:
+// "Created At: ...\nCompleted At: ...\nCommand exited with code N.\n\nCommand output:\n...").
+// Arbitrary command stdout after "Command output:" or outputs lacking the
+// structured AGY header are never scanned.
 func ParseCommandExitCode(output string) (int, bool) {
-	for line := range strings.Lines(output) {
-		trimmed := strings.TrimSpace(line)
-		rest, ok := strings.CutPrefix(trimmed, "Command exited with code ")
+	header := output
+	if len(header) > maxCommandHeaderBytes {
+		header = header[:maxCommandHeaderBytes]
+	}
+	var sawCreatedAt, sawCompletedAt bool
+	lineCount := 0
+	for rawLine := range strings.Lines(header) {
+		lineCount++
+		if lineCount > maxCommandHeaderLines {
+			break
+		}
+		line := strings.TrimRight(rawLine, "\r\n")
+		if line == "Command output:" {
+			break
+		}
+		if strings.HasPrefix(line, "Created At: ") {
+			sawCreatedAt = true
+			continue
+		}
+		if strings.HasPrefix(line, "Completed At: ") {
+			sawCompletedAt = true
+			continue
+		}
+		if !sawCreatedAt || !sawCompletedAt {
+			continue
+		}
+		rest, ok := strings.CutPrefix(line, "Command exited with code ")
 		if !ok {
 			continue
 		}

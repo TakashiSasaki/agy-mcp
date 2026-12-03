@@ -138,8 +138,22 @@ func (m *Manager) reconcileCloudJobs(ctx context.Context, jobs []cloudJob, expli
 		return nil, fmt.Errorf("read Remote Control summary snapshots: %w", snapshotErr)
 	}
 
+	// Pick the newest staged job per conversation so drift repair uses the latest
+	// revision/title rather than whichever job ID appears first in directory order.
+	newestStaged := make(map[string]string)
+	for i := range jobs {
+		job := &jobs[i]
+		if !job.staged() {
+			continue
+		}
+		cid := job.receipt.ConversationID
+		prevID, exists := newestStaged[cid]
+		if !exists || stagedJobNewer(job, findCloudJobByID(jobs, prevID)) {
+			newestStaged[cid] = job.meta.ID
+		}
+	}
+
 	batch := make([]cloudJob, 0, len(jobs))
-	seenStaged := make(map[string]bool)
 	for i := range jobs {
 		job := &jobs[i]
 		if !job.staged() {
@@ -155,15 +169,15 @@ func (m *Manager) reconcileCloudJobs(ctx context.Context, jobs []cloudJob, expli
 			if !ready {
 				continue
 			}
-		} else if !seenStaged[job.receipt.ConversationID] {
-			seenStaged[job.receipt.ConversationID] = true
-			m.verifyAndRepairStagedDrift(ctx, job, explicit)
 		}
 		if snapshotErr == nil && cloudSnapshotsMatch(job.receipt.ConversationID, job.target(), cli, daemon) {
 			if err := m.confirmCloudJob(job); err != nil {
 				return nil, err
 			}
 			continue
+		}
+		if job.staged() && newestStaged[job.receipt.ConversationID] == job.meta.ID {
+			m.verifyAndRepairStagedDrift(ctx, job, explicit)
 		}
 		if job.receipt.State != jobstore.CloudPending || job.receipt.Reason != cloudManualRefresh {
 			if err := job.write(jobstore.CloudPending, cloudManualRefresh, m.now()); err != nil {
@@ -172,7 +186,41 @@ func (m *Manager) reconcileCloudJobs(ctx context.Context, jobs []cloudJob, expli
 		}
 		batch = append(batch, *job)
 	}
+	m.pruneExpiredDriftCooldown()
 	return batch, nil
+}
+
+func findCloudJobByID(jobs []cloudJob, id string) *cloudJob {
+	for i := range jobs {
+		if jobs[i].meta.ID == id {
+			return &jobs[i]
+		}
+	}
+	return nil
+}
+
+func stagedJobNewer(a, b *cloudJob) bool {
+	if b == nil {
+		return true
+	}
+	if a.receipt.Revision.Steps != b.receipt.Revision.Steps {
+		return a.receipt.Revision.Steps > b.receipt.Revision.Steps
+	}
+	if !a.meta.StartedAt.Equal(b.meta.StartedAt) {
+		return a.meta.StartedAt.After(b.meta.StartedAt)
+	}
+	return a.meta.ID > b.meta.ID
+}
+
+func (m *Manager) pruneExpiredDriftCooldown() {
+	now := m.now()
+	m.cloudDriftMu.Lock()
+	for cid, until := range m.cloudDriftCooldown {
+		if !now.Before(until) {
+			delete(m.cloudDriftCooldown, cid)
+		}
+	}
+	m.cloudDriftMu.Unlock()
 }
 
 func summaryReadError(err error) error {
@@ -254,9 +302,12 @@ func (m *Manager) readSummaryBinding(ctx context.Context, cid string) (projectID
 	if err := checkAdoptionDB(m.conversationsDBPath); err != nil {
 		return "", "", false, false
 	}
-	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
-	db, err := sql.Open("sqlite", conversationDBURI(m.conversationsDBPath, "ro")+"&_pragma=busy_timeout%28500%29")
+	db, err := sql.Open("sqlite", conversationDBURI(m.conversationsDBPath, "ro")+"&_pragma=busy_timeout%2850%29")
 	if err != nil {
 		return "", "", false, false
 	}
@@ -279,6 +330,9 @@ func (m *Manager) confirmCloudJob(job *cloudJob) error {
 	if err := job.write(jobstore.CloudConfirmed, "", m.now()); err != nil {
 		return err
 	}
+	m.cloudDriftMu.Lock()
+	delete(m.cloudDriftCooldown, job.receipt.ConversationID)
+	m.cloudDriftMu.Unlock()
 	log.Printf("cloud sync confirmed job %s conversation %s steps=%d", job.meta.ID,
 		job.receipt.ConversationID, job.receipt.Revision.Steps)
 	return nil

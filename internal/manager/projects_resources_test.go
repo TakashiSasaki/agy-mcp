@@ -278,6 +278,9 @@ func TestStatusExecutionTelemetryObservedVsUnobserved(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(legacyDir, jobstore.ExitCodeFile), []byte("0\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(jobstore.ErrPath(legacyDir), []byte("root agent idle; waiting up to 5s for 1 background task(s)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	stLegacy, err := mgr.Status("job-legacy")
 	if err != nil {
 		t.Fatal(err)
@@ -323,5 +326,35 @@ func TestStatusExecutionTelemetryObservedVsUnobserved(t *testing.T) {
 		stObs.ExecutionTelemetry.AgentResponseSegments != 2 ||
 		!stObs.ExecutionTelemetry.BackgroundWaitObserved {
 		t.Fatalf("unexpected ExecutionTelemetry: %+v", stObs.ExecutionTelemetry)
+	}
+}
+
+func TestResolveProjectTargetUsesChronologicalLastActiveOrder(t *testing.T) {
+	mgr, db := testCloudWorker(t)
+	projectsDir := t.TempDir()
+	mgr.projectsDir = projectsDir
+
+	root := canonicalProjectTestRoot(t)
+	writeProjectResources(t, projectsDir, "proj-older-tz.json", "proj-older-tz", "shared", root)
+	writeProjectResources(t, projectsDir, "proj-newer-utc.json", "proj-newer-utc", "shared", root)
+
+	// Both have 1 conversation. "2026-12-03T10:00:00+09:00" (01:00Z) is older than
+	// "2026-12-03T02:00:00Z", even though lexicographically "10" > "02".
+	if _, err := db.Exec("INSERT INTO conversation_summaries VALUES ('c-old', 'Old', '', 1, '2026-12-03T10:00:00+09:00', 'IDLE', 0, 'proj-older-tz')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO conversation_summaries VALUES ('c-new', 'New', '', 1, '2026-12-03T02:00:00Z', 'IDLE', 0, 'proj-newer-utc')"); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := mgr.resolveProjectTarget(root, "")
+	if err == nil {
+		t.Fatal("expected ambiguous project error")
+	}
+	msg := err.Error()
+	idxNew := strings.Index(msg, "proj-newer-utc")
+	idxOld := strings.Index(msg, "proj-older-tz")
+	if idxNew < 0 || idxOld < 0 || idxNew > idxOld {
+		t.Fatalf("expected proj-newer-utc ordered before proj-older-tz, got %q", msg)
 	}
 }
