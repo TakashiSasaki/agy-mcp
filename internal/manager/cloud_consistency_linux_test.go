@@ -112,18 +112,7 @@ func TestStartJobCloudPassesCanonicalProjectFlagToFakeAgy(t *testing.T) {
 	if job.CloudProjectID != projectUUID {
 		t.Fatalf("job.CloudProjectID = %q, want %q", job.CloudProjectID, projectUUID)
 	}
-	waitDeadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(waitDeadline) {
-		if _, err := os.Stat(argsLog); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	raw, err := os.ReadFile(argsLog)
-	if err != nil {
-		t.Fatalf("read fake agy args log: %v", err)
-	}
-	args := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	args := readFakeAgyArgs(t, m, job.ID, argsLog)
 	idx := slices.Index(args, "--project")
 	if idx < 0 || idx+1 >= len(args) || args[idx+1] != projectUUID {
 		t.Fatalf("fake agy args missing --project %s: %q", projectUUID, args)
@@ -148,19 +137,21 @@ func TestStartJobCloudPassesCanonicalProjectFlagToFakeAgy(t *testing.T) {
 		t.Fatalf("StartJob non-cloud failed: %v", err)
 	}
 	deferJobDone(t, m, nonCloud.ID)
-	waitDeadline = time.Now().Add(10 * time.Second)
-	for time.Now().Before(waitDeadline) {
-		if _, err := os.Stat(argsLog); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	raw, err = os.ReadFile(argsLog)
-	if err != nil {
-		t.Fatalf("read non-cloud fake agy args log: %v", err)
-	}
-	nonCloudArgs := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	nonCloudArgs := readFakeAgyArgs(t, m, nonCloud.ID, argsLog)
 	if slices.Contains(nonCloudArgs, "--project") {
 		t.Fatalf("non-cloud job must not pass --project: %q", nonCloudArgs)
 	}
+}
+
+func readFakeAgyArgs(t *testing.T, m *Manager, jobID, path string) []string {
+	t.Helper()
+	testutil.WaitFor(t, 10*time.Second, func() bool {
+		_, done := m.store.ExitCode(jobID)
+		return done
+	}, "fake agy supervisor did not exit")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read fake agy args log: %v", err)
+	}
+	return strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
 }

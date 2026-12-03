@@ -59,11 +59,11 @@ func TestProjectResourceDiscoveryPreservesRootsAndIDs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	config := t.TempDir()
+	projectsDir := t.TempDir()
 	uri := projectFileURI(first, "")
-	writeProjectResources(t, config, "a.json", "multi", "Same name", uri, second)
-	writeProjectResources(t, config, "b.json", "alias", "Same name", uri)
-	m := &Manager{projectsDir: config, dataDir: t.TempDir()}
+	writeProjectResources(t, projectsDir, "a.json", "multi", "Same name", uri, second)
+	writeProjectResources(t, projectsDir, "b.json", "alias", "Same name", uri)
+	m := &Manager{projectsDir: projectsDir, dataDir: t.TempDir()}
 	projects, err := m.ListProjects("")
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +98,7 @@ func TestProjectResourceDiscoveryPreservesRootsAndIDs(t *testing.T) {
 		t.Fatalf("listing unstable: %+v then %+v", projects, again)
 	}
 	// Repeated identical resources are one selection, not an artificial ambiguity.
-	writeProjectResources(t, config, "c.json", "repeated", "Repeated", second, second)
+	writeProjectResources(t, projectsDir, "c.json", "repeated", "Repeated", second, second)
 	out, err = m.ResolveWorkspace("repeated", "")
 	if err != nil {
 		t.Fatal(err)
@@ -135,9 +135,9 @@ func TestProjectOrdinaryRepositoryLinkedWorktrees(t *testing.T) {
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("worktree: %v %s", err, output)
 	}
-	config := t.TempDir()
-	writeProjectResources(t, config, "repo.json", "ordinary", "ordinary", repo)
-	m := &Manager{projectsDir: config, dataDir: t.TempDir()}
+	projectsDir := t.TempDir()
+	writeProjectResources(t, projectsDir, "repo.json", "ordinary", "ordinary", repo)
+	m := &Manager{projectsDir: projectsDir, dataDir: t.TempDir()}
 	out, err := m.ResolveWorkspace("ordinary", "")
 	if err != nil {
 		t.Fatal(err)
@@ -166,15 +166,15 @@ func TestResolveWorkspaceDuplicateSameRootAndDifferentRootCollision(t *testing.T
 	otherRepo := filepath.Join(root, "other-repo")
 	createTestGitRepo(t, otherRepo)
 
-	config := t.TempDir()
+	projectsDir := t.TempDir()
 	// Same canonical root registered under two different IDs with the same name.
-	writeProjectResources(t, config, "dup-a.json", "dup-id-a", "dup-repo", repo)
-	writeProjectResources(t, config, "dup-b.json", "dup-id-b", "dup-repo", repo)
+	writeProjectResources(t, projectsDir, "dup-a.json", "dup-id-a", "dup-repo", repo)
+	writeProjectResources(t, projectsDir, "dup-b.json", "dup-id-b", "dup-repo", repo)
 	// Different roots registered with the same name "collide".
-	writeProjectResources(t, config, "col-a.json", "col-id-a", "collide", repo)
-	writeProjectResources(t, config, "col-b.json", "col-id-b", "collide", otherRepo)
+	writeProjectResources(t, projectsDir, "col-a.json", "col-id-a", "collide", repo)
+	writeProjectResources(t, projectsDir, "col-b.json", "col-id-b", "collide", otherRepo)
 
-	m := &Manager{projectsDir: config, dataDir: t.TempDir()}
+	m := &Manager{projectsDir: projectsDir, dataDir: t.TempDir()}
 
 	// Same-root duplicate registrations resolve to the worktree cleanly instead of
 	// failing with identical ID-free project candidates.

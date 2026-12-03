@@ -772,7 +772,6 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	if err != nil {
 		return Job{}, err
 	}
-	args = buildAgyArgs(req)
 
 	// After the replay check on purpose: a retry of a job that already exists must
 	// return it whatever its priority and the quota are now. A refusal creates
@@ -789,9 +788,11 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		return Job{}, err
 	}
 	defer releaseLaunch()
-	if cloud != nil && cloud.ProjectID != "" {
-		args = buildAgyArgsWithProject(req, cloud.ProjectID)
+	var projectID string
+	if cloud != nil {
+		projectID = cloud.ProjectID
 	}
+	args = buildAgyArgsWithProject(req, projectID)
 
 	// Serialize shared-store admission across sibling agy-mcp processes so
 	// live-job cap, conversation busy, workspace lock checks, and durable PID

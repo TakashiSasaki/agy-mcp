@@ -339,7 +339,7 @@ func (m *Manager) deriveStatus(id string) (Status, error) {
 			st.ExecutionTelemetry = &t
 		}
 	}
-	if readStderrNotices(dir).backgroundWaitObserved && st.ExecutionTelemetry != nil {
+	if st.ExecutionTelemetry != nil && readStderrNotices(dir).backgroundWaitObserved {
 		st.ExecutionTelemetry.BackgroundWaitObserved = true
 	}
 	reconcileProgressFromEvents(dir, hasProgress, &st)

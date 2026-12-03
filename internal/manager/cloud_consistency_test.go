@@ -1,8 +1,10 @@
 package manager
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -135,7 +137,7 @@ func TestCloudWorkerRepairsStagedSummaryDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(afterBytes) != string(stagedBytes) {
+	if !bytes.Equal(afterBytes, stagedBytes) {
 		t.Fatalf("drift repair rewrote receipt:\nbefore=%s\nafter=%s", stagedBytes, afterBytes)
 	}
 
@@ -170,35 +172,35 @@ func TestCloudWorkerRepairsStagedSummaryDrift(t *testing.T) {
 	}
 }
 
-func TestCloudWorkerStagedDriftGuards(t *testing.T) {
-	setupStaged := func(t *testing.T, cid, summaryProject, summaryTitle, status string, notIdle int) (*Manager, *sql.DB, string, time.Time) {
-		t.Helper()
-		m, db := testCloudWorker(t)
-		now := time.Now().UTC()
-		m.now = func() time.Time { return now }
-		trajectory := testAdoptionTrajectory(t, m.cfg.StateDir, cid)
-		if _, err := trajectory.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY); INSERT INTO steps VALUES (0)"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec("INSERT INTO conversation_summaries VALUES (?, ?, 'Preview', 1, ?, ?, ?, ?)",
-			cid, summaryTitle, now.Format(time.RFC3339Nano), status, notIdle, summaryProject); err != nil {
-			t.Fatal(err)
-		}
-		dir := testCloudTerminalJob(t, m, "job-"+cid, cid, "Target Title")
-		if err := jobstore.WriteCloudSync(dir, jobstore.CloudSync{
-			State:          jobstore.CloudPending,
-			Reason:         cloudManualRefresh,
-			ConversationID: cid,
-			Title:          "Target Title",
-			Revision:       jobstore.CloudRevision{Modified: now, Steps: 1},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		return m, db, dir, now
+func stagedDriftFixture(t *testing.T, cid, summaryProject, summaryTitle, status string, notIdle int) (*Manager, *sql.DB, string) {
+	t.Helper()
+	m, db := testCloudWorker(t)
+	now := time.Now().UTC()
+	m.now = func() time.Time { return now }
+	trajectory := testAdoptionTrajectory(t, m.cfg.StateDir, cid)
+	if _, err := trajectory.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY); INSERT INTO steps VALUES (0)"); err != nil {
+		t.Fatal(err)
 	}
+	if _, err := db.Exec("INSERT INTO conversation_summaries VALUES (?, ?, 'Preview', 1, ?, ?, ?, ?)",
+		cid, summaryTitle, now.Format(time.RFC3339Nano), status, notIdle, summaryProject); err != nil {
+		t.Fatal(err)
+	}
+	dir := testCloudTerminalJob(t, m, "job-"+cid, cid, "Target Title")
+	if err := jobstore.WriteCloudSync(dir, jobstore.CloudSync{
+		State:          jobstore.CloudPending,
+		Reason:         cloudManualRefresh,
+		ConversationID: cid,
+		Title:          "Target Title",
+		Revision:       jobstore.CloudRevision{Modified: now, Steps: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return m, db, dir
+}
 
+func TestCloudWorkerStagedDriftGuards(t *testing.T) {
 	t.Run("unchanged no-op", func(t *testing.T) {
-		m, db, _, _ := setupStaged(t, "conv-noop", workerTestProject, "Target Title", "IDLE", 0)
+		m, db, _ := stagedDriftFixture(t, "conv-noop", workerTestProject, "Target Title", "IDLE", 0)
 		jobs, _, err := m.cloudJobs()
 		if err != nil {
 			t.Fatal(err)
@@ -216,7 +218,7 @@ func TestCloudWorkerStagedDriftGuards(t *testing.T) {
 	})
 
 	t.Run("user-moved project not overwritten", func(t *testing.T) {
-		m, db, _, _ := setupStaged(t, "conv-moved", "user-other-project", "User Title", "IDLE", 0)
+		m, db, _ := stagedDriftFixture(t, "conv-moved", "user-other-project", "User Title", "IDLE", 0)
 		jobs, _, err := m.cloudJobs()
 		if err != nil {
 			t.Fatal(err)
@@ -234,7 +236,7 @@ func TestCloudWorkerStagedDriftGuards(t *testing.T) {
 	})
 
 	t.Run("explicit title preserved on project revert", func(t *testing.T) {
-		m, db, _, _ := setupStaged(t, "conv-title", "default-cli-project", "Explicit User Title", "IDLE", 0)
+		m, db, _ := stagedDriftFixture(t, "conv-title", "default-cli-project", " Explicit User Title ", "IDLE", 0)
 		jobs, _, err := m.cloudJobs()
 		if err != nil {
 			t.Fatal(err)
@@ -246,13 +248,13 @@ func TestCloudWorkerStagedDriftGuards(t *testing.T) {
 		if err := db.QueryRow("SELECT project_id, title FROM conversation_summaries WHERE conversation_id = ?", "conv-title").Scan(&proj, &title); err != nil {
 			t.Fatal(err)
 		}
-		if proj != workerTestProject || title != "Explicit User Title" {
-			t.Fatalf("got (%q, %q), want (%q, %q)", proj, title, workerTestProject, "Explicit User Title")
+		if proj != workerTestProject || title != " Explicit User Title " {
+			t.Fatalf("got (%q, %q), want (%q, %q)", proj, title, workerTestProject, " Explicit User Title ")
 		}
 	})
 
 	t.Run("running session no mutation", func(t *testing.T) {
-		m, db, _, _ := setupStaged(t, "conv-running", "default-cli-project", "", "RUNNING", 1)
+		m, db, _ := stagedDriftFixture(t, "conv-running", "default-cli-project", "", "RUNNING", 1)
 		jobs, _, err := m.cloudJobs()
 		if err != nil {
 			t.Fatal(err)
@@ -270,7 +272,7 @@ func TestCloudWorkerStagedDriftGuards(t *testing.T) {
 	})
 
 	t.Run("malformed or missing DB leaves job intact", func(t *testing.T) {
-		m, db, dir, _ := setupStaged(t, "conv-bad-db", "default-cli-project", "", "IDLE", 0)
+		m, db, dir := stagedDriftFixture(t, "conv-bad-db", "default-cli-project", "", "IDLE", 0)
 		_ = db.Close()
 		if err := os.WriteFile(m.conversationsDBPath, []byte("not-a-sqlite-db"), 0o600); err != nil {
 			t.Fatal(err)
@@ -287,6 +289,37 @@ func TestCloudWorkerStagedDriftGuards(t *testing.T) {
 			t.Fatalf("corrupt DB damaged staged receipt: %+v err=%v", receipt, err)
 		}
 	})
+}
+
+func TestStagedRepairPreservesConcurrentBindingChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name, project, title string
+	}{
+		{name: "moved", project: "user-other-project"},
+		{name: "renamed", project: defaultCLIProjectID, title: "User Title"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const cid = "conv-concurrent-change"
+			m, db, _ := stagedDriftFixture(t, cid, defaultCLIProjectID, "", "IDLE", 0)
+			project, title, active, ok := m.readSummaryBinding(t.Context(), cid)
+			if !ok || active {
+				t.Fatalf("expected readable idle summary, active=%v ok=%v", active, ok)
+			}
+			if _, err := db.Exec("UPDATE conversation_summaries SET project_id = ?, title = ? WHERE conversation_id = ?", tc.project, tc.title, cid); err != nil {
+				t.Fatal(err)
+			}
+			observed := adoptionBinding{project: project, title: title}
+			if _, err := m.persistAdoption(t.Context(), m.conversationsDBPath, AdoptConversationInput{
+				ConversationID: cid, Project: workerTestProject, Title: "Target Title",
+			}, &observed); !errors.Is(err, errAdoptionBindingChanged) {
+				t.Fatalf("staged repair should skip a changed binding, got %v", err)
+			}
+			project, title, _, ok = m.readSummaryBinding(t.Context(), cid)
+			if !ok || project != tc.project || title != tc.title {
+				t.Fatalf("staged repair changed the user's binding to (%q, %q)", project, title)
+			}
+		})
+	}
 }
 
 func TestStatusObservedLocalBinding(t *testing.T) {

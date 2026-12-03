@@ -300,7 +300,7 @@ func (m *Manager) ListConversations(in ListConversationsInput) (*ListConversatio
 				target := daemonConversation{project: projectID.String, title: title.String, revision: revision.latest(cliSummaries[cid].revision)}
 				syncState = daemonConversationState(daemonSummaries, cid, target)
 			}
-		} else if projectID.String == "default-cli-project" {
+		} else if projectID.String == defaultCLIProjectID {
 			syncScope = "cli_default"
 		}
 

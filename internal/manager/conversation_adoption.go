@@ -25,6 +25,7 @@ import (
 var adoptionConversationID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 var errConversationActive = errors.New("conversation is busy. Wait for it to become idle before adopting")
+var errAdoptionBindingChanged = errors.New("conversation project or title changed before repair")
 
 // AdoptConversation persists the project and title for the same conversation
 // ID, then separately observes the Remote Control daemon's summary.
@@ -75,7 +76,7 @@ func (m *Manager) AdoptConversation(ctx context.Context, in AdoptConversationInp
 	if dbPath == "" {
 		dbPath = defaultConversationsDBPath()
 	}
-	res, err := m.persistAdoption(ctx, dbPath, in)
+	res, err := m.persistAdoption(ctx, dbPath, in, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -83,16 +84,20 @@ func (m *Manager) AdoptConversation(ctx context.Context, in AdoptConversationInp
 	return res, nil
 }
 
+type adoptionBinding struct {
+	project string
+	title   string
+}
+
 type adoptionRecord struct {
-	project  string
-	title    string
+	adoptionBinding
 	preview  string
 	raw      []byte
 	active   bool
 	revision conversationRevision
 }
 
-func (m *Manager) persistAdoption(ctx context.Context, dbPath string, in AdoptConversationInput) (*AdoptConversationResult, error) {
+func (m *Manager) persistAdoption(ctx context.Context, dbPath string, in AdoptConversationInput, expected *adoptionBinding) (*AdoptConversationResult, error) {
 	if err := checkAdoptionDB(dbPath); err != nil {
 		return nil, fmt.Errorf("open conversation summary: %w", err)
 	}
@@ -113,6 +118,10 @@ func (m *Manager) persistAdoption(ctx context.Context, dbPath string, in AdoptCo
 	}
 	if record.active {
 		return nil, errConversationActive
+	}
+	// AGY can update the summary between the worker's read and this transaction.
+	if expected != nil && record.adoptionBinding != *expected {
+		return nil, errAdoptionBindingChanged
 	}
 	project, err := m.resolveProjectTarget(in.Project, record.project)
 	if err != nil {
@@ -464,7 +473,7 @@ func (m *Manager) refreshAdoption(ctx context.Context, dbPath string, in AdoptCo
 		// Recheck the local binding after stopping the daemon in case it
 		// flushed its older summary during shutdown.
 		in.Project, in.Title = res.ProjectID, res.Title
-		persisted, err := m.persistAdoption(ctx, dbPath, in)
+		persisted, err := m.persistAdoption(ctx, dbPath, in, nil)
 		if err != nil {
 			return err
 		}

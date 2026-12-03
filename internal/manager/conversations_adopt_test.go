@@ -433,7 +433,9 @@ func TestAdoptConversationRequiresConversationID(t *testing.T) {
 
 func TestRestartSyncDaemonCooldownUsesEffectiveLast(t *testing.T) {
 	now := time.Date(2026, 12, 3, 12, 0, 10, 0, time.UTC)
-	mgr := New(config.Config{StateDir: t.TempDir()})
+	stateDir := t.TempDir()
+	mgr := New(config.Config{StateDir: stateDir})
+	mgr.SetConversationsDBPathForTest(filepath.Join(stateDir, "conversation_summaries.db"))
 	mgr.now = func() time.Time { return now }
 	if err := os.MkdirAll(mgr.cloudDir(), 0o700); err != nil {
 		t.Fatal(err)

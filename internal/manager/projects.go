@@ -23,6 +23,8 @@ type ProjectWorktree struct {
 	IsClean  bool   `json:"is_clean" jsonschema:"true if Git reports no tracked changes; untracked files are ignored"`
 }
 
+const defaultCLIProjectID = "default-cli-project"
+
 // ProjectInfo provides structured metadata for a repository/project.
 type ProjectInfo struct {
 	ID                 string            `json:"id" jsonschema:"project identifier; a multi-root project has one entry per root with the same identifier"`
@@ -308,7 +310,7 @@ func discoverRegisteredProjects(dir string) (projects map[projectKey]*ProjectInf
 			syncScope := "cloud"
 			isCloudSynced := true
 			switch {
-			case id == "default-cli-project":
+			case id == defaultCLIProjectID:
 				syncScope = "cli_default"
 				isCloudSynced = false
 			case id == "outside-of-project":

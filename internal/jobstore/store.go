@@ -108,7 +108,7 @@ func ResultPath(dir string) string   { return filepath.Join(dir, ResultFile) }
 // ExecutionTelemetry records factual, secret-free counters observed from agy's
 // stream-json events and stderr. Absent when unobserved (e.g. legacy jobs).
 type ExecutionTelemetry struct {
-	CommandExitObserved    int  `json:"command_exit_observed" jsonschema:"count of run_command DONE events whose output matched 'Command exited with code N.'"`
+	CommandExitObserved    int  `json:"command_exit_observed" jsonschema:"count of distinct run_command step indices with a recognized AGY exit-code header in a DONE event"`
 	NonzeroCommandExits    int  `json:"nonzero_command_exits" jsonschema:"count of observed run_command exits where N != 0"`
 	AgentResponseSegments  int  `json:"agent_response_segments" jsonschema:"count of distinct agent_response step indices that emitted text deltas"`
 	BackgroundWaitObserved bool `json:"background_wait_observed" jsonschema:"true when agy stderr logged waiting on outstanding background task(s) while idle"`

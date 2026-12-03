@@ -338,7 +338,7 @@ type statusOutput struct {
 	EndGitBranch       string                       `json:"end_git_branch,omitempty" jsonschema:"git branch of execution_cwd observed when the job reached a terminal state"`
 	EndGitHead         string                       `json:"end_git_head,omitempty" jsonschema:"full Git commit object ID of execution_cwd observed when the job reached a terminal state; pass directly as expected_git_head to follow-up jobs"`
 	GitChangeSummary   *jobstore.GitChangeSummary   `json:"git_change_summary,omitempty" jsonschema:"grounded before/after Git change summary for execution_cwd observed on terminal jobs; omits uncommitted diff counts when the worktree was already dirty or unknown at start"`
-	ExecutionTelemetry *jobstore.ExecutionTelemetry `json:"execution_telemetry,omitempty" jsonschema:"best-effort factual execution counters observed from stream-json events and stderr (command_exit_observed, nonzero_command_exits, agent_response_segments, background_wait_observed); absent when unobserved. Observational only; state=done and agy_verification remain authoritative"`
+	ExecutionTelemetry *jobstore.ExecutionTelemetry `json:"execution_telemetry,omitempty" jsonschema:"best-effort counters observed from stream-json events and stderr (command_exit_observed, nonzero_command_exits, agent_response_segments, background_wait_observed). Absent when unobserved. Check state for the job outcome and agy_verification for test evidence"`
 	// StepType answers "what is it doing" for a running job, which is the whole
 	// point of polling one. It reaches the wire as well as the progress
 	// notification because Claude Code never surfaces notifications to the model.

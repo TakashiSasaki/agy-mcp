@@ -125,27 +125,8 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 				// repeats and agy does not emit one per step, so a step-indexed filter
 				// would keep one delta of the step and drop the rest, whichever way it
 				// dedups. TestConsumeStreamAccumulatesChunksWithinOneStep pins exactly that.
-				if su.StepType == streamjson.StepTypeAgentResponse && su.TextDelta != "" {
-					if !seenAgentSteps[su.StepIndex] {
-						seenAgentSteps[su.StepIndex] = true
-						telemetry.AgentResponseSegments++
-					}
-					// A failed append costs partial-result fidelity, nothing more: the
-					// terminal result event is the authoritative response and is written
-					// separately. Losing the stream would be worse than losing this text.
-					_, _ = io.WriteString(out, su.TextDelta)
-				}
-				if su.ToolNameOf() == "run_command" && su.State == streamjson.StateDone && su.ToolInfo != nil && su.ToolInfo.Output != "" {
-					if !seenCommandSteps[su.StepIndex] {
-						if code, ok := streamjson.ParseCommandExitCode(su.ToolInfo.Output); ok {
-							seenCommandSteps[su.StepIndex] = true
-							telemetry.CommandExitObserved++
-							if code != 0 {
-								telemetry.NonzeroCommandExits++
-							}
-						}
-					}
-				}
+				recordAgentResponse(su, out, &telemetry, seenAgentSteps)
+				recordCommandExit(su, &telemetry, seenCommandSteps)
 			}
 		case streamjson.EventResult:
 			if ev.Result != nil {
@@ -190,6 +171,32 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 		journal.NoteMalformed(oc.malformed)
 	}
 	return oc
+}
+
+func recordAgentResponse(step *streamjson.StepUpdate, out io.Writer, telemetry *jobstore.ExecutionTelemetry, seen map[int]bool) {
+	if step.StepType != streamjson.StepTypeAgentResponse || step.TextDelta == "" {
+		return
+	}
+	if !seen[step.StepIndex] {
+		seen[step.StepIndex] = true
+		telemetry.AgentResponseSegments++
+	}
+	// A failed append costs partial-result fidelity. The terminal result event
+	// carries the authoritative response and is written separately.
+	_, _ = io.WriteString(out, step.TextDelta)
+}
+
+func recordCommandExit(step *streamjson.StepUpdate, telemetry *jobstore.ExecutionTelemetry, seen map[int]bool) {
+	if step.ToolNameOf() != "run_command" || step.State != streamjson.StateDone || step.ToolInfo == nil || seen[step.StepIndex] {
+		return
+	}
+	if code, ok := streamjson.ParseCommandExitCode(step.ToolInfo.Output); ok {
+		seen[step.StepIndex] = true
+		telemetry.CommandExitObserved++
+		if code != 0 {
+			telemetry.NonzeroCommandExits++
+		}
+	}
 }
 
 // persist writes the terminal result to the job directory and notes any skipped

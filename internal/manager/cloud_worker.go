@@ -265,11 +265,11 @@ func (m *Manager) verifyAndRepairStagedDrift(ctx context.Context, job *cloudJob,
 	targetProject := job.meta.Cloud.ProjectID
 	targetTitle := job.receipt.Title
 	// Never overwrite a conversation the user intentionally moved to another project.
-	if currentProject != "" && currentProject != "default-cli-project" && currentProject != targetProject {
+	if currentProject != "" && currentProject != defaultCLIProjectID && currentProject != targetProject {
 		return
 	}
-	needsProjectRepair := (currentProject == "default-cli-project" || currentProject == "") &&
-		targetProject != "" && targetProject != "default-cli-project"
+	needsProjectRepair := (currentProject == defaultCLIProjectID || currentProject == "") &&
+		targetProject != "" && targetProject != defaultCLIProjectID
 	needsTitleRepair := currentTitle == "" && targetTitle != ""
 	if !needsProjectRepair && !needsTitleRepair {
 		return
@@ -279,18 +279,19 @@ func (m *Manager) verifyAndRepairStagedDrift(ctx context.Context, job *cloudJob,
 	m.cloudDriftCooldown[cid] = m.now().Add(cloudDriftRepairCooldown)
 	m.cloudDriftMu.Unlock()
 
-	repairTitle := currentTitle
+	var repairTitle string
 	if needsTitleRepair {
 		repairTitle = targetTitle
 	}
 	repairCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	expected := adoptionBinding{project: currentProject, title: currentTitle}
 	if _, err := m.persistAdoption(repairCtx, m.conversationsDBPath, AdoptConversationInput{
 		ConversationID: cid,
 		Project:        targetProject,
 		Title:          repairTitle,
-	}); err != nil {
-		if !errors.Is(err, errConversationActive) {
+	}, &expected); err != nil {
+		if !errors.Is(err, errConversationActive) && !errors.Is(err, errAdoptionBindingChanged) {
 			log.Printf("cloud sync staged drift repair skipped for conversation %s: %v", cid, err)
 		}
 		return
@@ -382,7 +383,7 @@ func (m *Manager) prepareCloudBatch(ctx context.Context, targets map[string]daem
 	}
 	for id, target := range targets {
 		if _, err := m.persistAdoption(ctx, m.conversationsDBPath,
-			AdoptConversationInput{ConversationID: id, Project: target.project, Title: target.title}); err != nil {
+			AdoptConversationInput{ConversationID: id, Project: target.project, Title: target.title}, nil); err != nil {
 			return err
 		}
 	}
