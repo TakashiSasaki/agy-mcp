@@ -202,26 +202,9 @@ func TestAcquireCloudGateExhaustsBudgetWhenHeld(t *testing.T) {
 func TestResolveProjectTargetAmbiguousListsMostActiveFirst(t *testing.T) {
 	regDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "conversation_summaries.db")
-
-	for _, p := range []struct {
-		id, name, root string
-	}{
-		{"proj-empty", "agy-mcp", "/data/agy-mcp-empty"},
-		{"proj-active", "agy-mcp", "/data/agy-mcp"},
-	} {
-		data, err := json.Marshal(map[string]any{
-			"id": p.id, "name": p.name,
-			"projectResources": map[string]any{
-				"resources": []map[string]string{{"folderUri": p.root}},
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(regDir, p.id+".json"), data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	root := canonicalProjectTestRoot(t)
+	writeProjectResources(t, regDir, "proj-empty.json", "proj-empty", "agy-mcp", filepath.Join(root, "agy-mcp-empty"))
+	writeProjectResources(t, regDir, "proj-active.json", "proj-active", "agy-mcp", filepath.Join(root, "agy-mcp"))
 
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
