@@ -3,6 +3,7 @@
 package manager
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -96,6 +97,7 @@ func TestStartJobCloudPassesCanonicalProjectFlagToFakeAgy(t *testing.T) {
 	if err := m.writeCloudJSON(cloudJournalFile, cloudMaintenance{}); err != nil {
 		t.Fatal(err)
 	}
+	assertStartRejectsUnusableCloudProject(t, m, projectsDir, workDir)
 
 	job, err := m.StartJob(StartRequest{
 		Prompt:  "hello cloud",
@@ -140,6 +142,25 @@ func TestStartJobCloudPassesCanonicalProjectFlagToFakeAgy(t *testing.T) {
 	nonCloudArgs := readFakeAgyArgs(t, m, nonCloud.ID, argsLog)
 	if slices.Contains(nonCloudArgs, "--project") {
 		t.Fatalf("non-cloud job must not pass --project: %q", nonCloudArgs)
+	}
+}
+
+// Removing the resolved-ID check starts a fresh job without its cloud project.
+func assertStartRejectsUnusableCloudProject(t *testing.T, m *Manager, projectsDir, workDir string) {
+	t.Helper()
+	const projectName = "Invalid launch project"
+	writeProjectResources(t, projectsDir, "invalid.json", "project with spaces", projectName, projectFileURI(workDir, ""))
+	job, err := m.StartJob(StartRequest{Prompt: "hello cloud", Project: projectName, Cwd: workDir})
+	if job.ID != "" {
+		deferJobDone(t, m, job.ID)
+	}
+	startErr, ok := errors.AsType[*StartError](err)
+	if !ok || startErr.Code != "cloud_project_invalid" {
+		t.Fatalf("unusable cloud project should be refused before launch: job=%+v, err=%v", job, err)
+	}
+	ids, err := m.store.List()
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("unusable cloud project created job state: ids=%v, err=%v", ids, err)
 	}
 }
 

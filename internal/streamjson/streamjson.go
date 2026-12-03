@@ -93,8 +93,8 @@ type Init struct {
 // memory only for conservative exit-code telemetry and is never persisted into
 // job metadata.
 type ToolInfo struct {
-	Name   string `json:"name,omitempty"`
-	Output string `json:"output,omitempty"`
+	Name   string          `json:"name,omitempty"`
+	Output json.RawMessage `json:"output,omitempty"`
 }
 
 const (

@@ -338,6 +338,10 @@ func (m *Manager) cloudAdmission(req StartRequest, agy string) (gate *os.File, i
 	if err != nil {
 		return nil, nil, refusedStart("cloud_project_invalid", "change_request", false, err)
 	}
+	if req.ConversationID == "" && !validProjectFlagValue(project.ID) {
+		return nil, nil, refusedStart("cloud_project_invalid", "change_request", false,
+			fmt.Errorf("registered cloud project ID cannot be passed to AGY for a new conversation"))
+	}
 	gate, waited, err := m.acquireCloudGate(cloudGateRetryBudget)
 	if err != nil {
 		return nil, nil, refusedStart("cloud_sync_unavailable", "check_configuration", true, fmt.Errorf("open cloud admission gate: %w", err))

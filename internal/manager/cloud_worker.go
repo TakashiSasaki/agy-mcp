@@ -233,7 +233,8 @@ func summaryReadError(err error) error {
 // verifyAndRepairStagedDrift performs a rate-limited, read-only check of
 // conversation_summaries.db for an already-staged idle job and narrowly repairs
 // clear summary reverts (project_id='default-cli-project'/empty or empty title)
-// via persistAdoption without restarting the daemon or rewriting receipts.
+// for the same persisted revision. Repair leaves annotation files and receipts
+// intact and does not restart the daemon.
 func (m *Manager) verifyAndRepairStagedDrift(ctx context.Context, job *cloudJob, explicit bool) {
 	cid := job.receipt.ConversationID
 	if !adoptionConversationID.MatchString(cid) || m.conversationsDBPath == "" {
@@ -265,7 +266,7 @@ func (m *Manager) verifyAndRepairStagedDrift(ctx context.Context, job *cloudJob,
 	targetProject := job.meta.Cloud.ProjectID
 	targetTitle := job.receipt.Title
 	// Never overwrite a conversation the user intentionally moved to another project.
-	if currentProject != "" && currentProject != defaultCLIProjectID && currentProject != targetProject {
+	if !repairableProjectBinding(currentProject, targetProject) {
 		return
 	}
 	needsProjectRepair := (currentProject == defaultCLIProjectID || currentProject == "") &&
@@ -285,7 +286,10 @@ func (m *Manager) verifyAndRepairStagedDrift(ctx context.Context, job *cloudJob,
 	}
 	repairCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	expected := adoptionBinding{project: currentProject, title: currentTitle}
+	expected := stagedAdoptionGuard{
+		summary:  adoptionBinding{project: currentProject, title: currentTitle},
+		revision: job.receipt.Revision,
+	}
 	if _, err := m.persistAdoption(repairCtx, m.conversationsDBPath, AdoptConversationInput{
 		ConversationID: cid,
 		Project:        targetProject,

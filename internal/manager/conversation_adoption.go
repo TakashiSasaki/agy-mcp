@@ -25,7 +25,7 @@ import (
 var adoptionConversationID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 var errConversationActive = errors.New("conversation is busy. Wait for it to become idle before adopting")
-var errAdoptionBindingChanged = errors.New("conversation project or title changed before repair")
+var errAdoptionBindingChanged = errors.New("conversation metadata changed or conflicts with staged repair")
 
 // AdoptConversation persists the project and title for the same conversation
 // ID, then separately observes the Remote Control daemon's summary.
@@ -89,6 +89,11 @@ type adoptionBinding struct {
 	title   string
 }
 
+type stagedAdoptionGuard struct {
+	summary  adoptionBinding
+	revision jobstore.CloudRevision
+}
+
 type adoptionRecord struct {
 	adoptionBinding
 	preview  string
@@ -97,7 +102,7 @@ type adoptionRecord struct {
 	revision conversationRevision
 }
 
-func (m *Manager) persistAdoption(ctx context.Context, dbPath string, in AdoptConversationInput, expected *adoptionBinding) (*AdoptConversationResult, error) {
+func (m *Manager) persistAdoption(ctx context.Context, dbPath string, in AdoptConversationInput, guard *stagedAdoptionGuard) (*AdoptConversationResult, error) {
 	if err := checkAdoptionDB(dbPath); err != nil {
 		return nil, fmt.Errorf("open conversation summary: %w", err)
 	}
@@ -106,7 +111,20 @@ func (m *Manager) persistAdoption(ctx context.Context, dbPath string, in AdoptCo
 		return nil, fmt.Errorf("open conversation summary: %w", err)
 	}
 	defer func() { _ = db.Close() }()
-	tx, err := db.BeginTx(ctx, nil)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin conversation adoption: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	trajectoryPath := filepath.Join(filepath.Dir(dbPath), "conversations", in.ConversationID+".db")
+	if guard != nil {
+		// Attach first so BEGIN IMMEDIATE reserves writes on both databases
+		// before repair checks either binding or the trajectory revision.
+		if err := attachAdoptionTrajectory(ctx, conn.ExecContext, trajectoryPath); err != nil {
+			return nil, fmt.Errorf("open conversation trajectory: %w", err)
+		}
+	}
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("begin conversation adoption: %w", err)
 	}
@@ -120,16 +138,26 @@ func (m *Manager) persistAdoption(ctx context.Context, dbPath string, in AdoptCo
 		return nil, errConversationActive
 	}
 	// AGY can update the summary between the worker's read and this transaction.
-	if expected != nil && record.adoptionBinding != *expected {
+	if guard != nil && record.adoptionBinding != guard.summary {
 		return nil, errAdoptionBindingChanged
 	}
 	project, err := m.resolveProjectTarget(in.Project, record.project)
 	if err != nil {
 		return nil, err
 	}
+	if guard != nil && project.ID != in.Project {
+		return nil, errAdoptionBindingChanged
+	}
 	title := adoptionTitle(in.Title, record.title, record.preview, in.ConversationID)
-	trajectoryPath := filepath.Join(filepath.Dir(dbPath), "conversations", in.ConversationID+".db")
-	trajectoryUpdated, err := updateAdoptionTrajectory(ctx, tx, trajectoryPath, project.ID)
+	annotationPath := filepath.Join(filepath.Dir(dbPath), "annotations", in.ConversationID+".pbtxt")
+	if guard == nil {
+		if err := attachAdoptionTrajectory(ctx, tx.ExecContext, trajectoryPath); err != nil {
+			return nil, fmt.Errorf("update conversation trajectory: %w", err)
+		}
+	} else if err := checkStagedAdoption(ctx, tx, &record, guard, annotationPath, project.ID, title); err != nil {
+		return nil, fmt.Errorf("verify staged repair: %w", err)
+	}
+	trajectoryUpdated, err := updateAdoptionTrajectory(ctx, tx, project.ID, guard != nil)
 	if err != nil {
 		return nil, fmt.Errorf("update conversation trajectory: %w", err)
 	}
@@ -137,10 +165,12 @@ func (m *Manager) persistAdoption(ctx context.Context, dbPath string, in AdoptCo
 	if err != nil {
 		return nil, fmt.Errorf("update conversation summary: %w", err)
 	}
-	annotationPath := filepath.Join(filepath.Dir(dbPath), "annotations", in.ConversationID+".pbtxt")
-	restoreAnnotation, err := writeAdoptionAnnotation(annotationPath, title)
-	if err != nil {
-		return nil, fmt.Errorf("update conversation annotation: %w", err)
+	var restoreAnnotation func() error
+	if guard == nil {
+		restoreAnnotation, err = writeAdoptionAnnotation(annotationPath, title)
+		if err != nil {
+			return nil, fmt.Errorf("update conversation annotation: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		if restoreAnnotation != nil {
@@ -207,23 +237,89 @@ func readAdoptionRecord(ctx context.Context, tx *sql.Tx, id string) (adoptionRec
 	return record, nil
 }
 
-func updateAdoptionTrajectory(ctx context.Context, tx *sql.Tx, path, project string) (bool, error) {
+func attachAdoptionTrajectory(ctx context.Context, exec func(context.Context, string, ...any) (sql.Result, error), path string) error {
 	if err := checkAdoptionDB(path); err != nil {
-		return false, err
+		return err
 	}
-	if _, err := tx.ExecContext(ctx, "ATTACH DATABASE ? AS adopted_trajectory", conversationDBURI(path, "rw")); err != nil {
-		return false, err
-	}
+	_, err := exec(ctx, "ATTACH DATABASE ? AS adopted_trajectory", conversationDBURI(path, "rw"))
+	return err
+}
+
+func updateAdoptionTrajectory(ctx context.Context, tx *sql.Tx, project string, guarded bool) (bool, error) {
 	var original []byte
 	err := tx.QueryRowContext(ctx, "SELECT data FROM adopted_trajectory.trajectory_metadata_blob WHERE id = 'main'").Scan(&original)
 	if err != nil {
 		return false, err
+	}
+	if guarded {
+		if err := checkStagedProject(original, project); err != nil {
+			return false, err
+		}
 	}
 	updated, err := protohelper.SetFieldBytes(original, trajectoryProjectField, []byte(project))
 	if err != nil || bytes.Equal(updated, original) {
 		return false, err
 	}
 	return oneAdoptionRow(tx.ExecContext(ctx, "UPDATE adopted_trajectory.trajectory_metadata_blob SET data = ? WHERE id = 'main'", updated))
+}
+
+func checkStagedAdoption(ctx context.Context, tx *sql.Tx, record *adoptionRecord, guard *stagedAdoptionGuard, annotationPath, project, title string) error {
+	var steps int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM adopted_trajectory.steps").Scan(&steps); err != nil {
+		return err
+	}
+	pinned := guard.revision
+	if steps != pinned.Steps || record.revision.steps > pinned.Steps ||
+		(record.revision.steps == pinned.Steps && record.revision.modified.After(pinned.Modified)) {
+		return errAdoptionBindingChanged
+	}
+	fields, err := protohelper.ParseFields(record.raw)
+	if err != nil {
+		return err
+	}
+	for _, field := range fields {
+		switch field.FieldNum {
+		case summaryTrajectoryField:
+			if err := checkStagedProject(field.LengthBytes, project); err != nil {
+				return err
+			}
+		case summaryAnnotationsField:
+			if err := checkStagedProtoValue(field.LengthBytes, annotationTitleField, func(current string) bool {
+				return current == "" || current == title
+			}); err != nil {
+				return err
+			}
+		default:
+			continue
+		}
+		if field.WireType != 2 {
+			return errAdoptionBindingChanged
+		}
+	}
+	return checkStagedAnnotationTitle(annotationPath, title)
+}
+
+func repairableProjectBinding(current, target string) bool {
+	return current == "" || current == defaultCLIProjectID || current == target
+}
+
+func checkStagedProject(data []byte, target string) error {
+	return checkStagedProtoValue(data, trajectoryProjectField, func(current string) bool {
+		return repairableProjectBinding(current, target)
+	})
+}
+
+func checkStagedProtoValue(data []byte, fieldNum int, repairable func(string) bool) error {
+	fields, err := protohelper.ParseFields(data)
+	if err != nil {
+		return err
+	}
+	for _, field := range fields {
+		if field.FieldNum == fieldNum && (field.WireType != 2 || !repairable(string(field.LengthBytes))) {
+			return errAdoptionBindingChanged
+		}
+	}
+	return nil
 }
 
 func updateAdoptionSummary(ctx context.Context, tx *sql.Tx, record adoptionRecord, id, project, title string) (bool, error) {
@@ -317,25 +413,54 @@ func readAdoptionAnnotation(path string) ([]byte, error) {
 	return data, nil
 }
 
-func annotationWithTitle(content, title string) (string, error) {
-	var found []int
+func annotationTitleSpan(content string) (start, end int, err error) {
 	for _, match := range annotationTokens.FindAllStringSubmatchIndex(content, -1) {
 		if match[2] < 0 {
 			continue
 		}
-		if found != nil {
-			return "", errors.New("annotation contains multiple titles")
+		if end != 0 {
+			return 0, 0, errors.New("annotation contains multiple titles")
 		}
-		found = match
+		start, end = match[2], match[3]
+	}
+	return start, end, nil
+}
+
+func checkStagedAnnotationTitle(path, title string) error {
+	data, err := readAdoptionAnnotation(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	start, end, err := annotationTitleSpan(string(data))
+	if err != nil {
+		return err
+	}
+	if end == 0 {
+		return nil
+	}
+	current, err := strconv.Unquote(string(data[start:end]))
+	if err != nil || current != "" && current != title {
+		return errAdoptionBindingChanged
+	}
+	return nil
+}
+
+func annotationWithTitle(content, title string) (string, error) {
+	start, end, err := annotationTitleSpan(content)
+	if err != nil {
+		return "", err
 	}
 	quoted := strconv.Quote(title)
-	if found == nil {
+	if end == 0 {
 		return "title:" + quoted + "\n" + content, nil
 	}
-	if current, err := strconv.Unquote(content[found[2]:found[3]]); err == nil && current == title {
+	if current, err := strconv.Unquote(content[start:end]); err == nil && current == title {
 		return content, nil
 	}
-	return content[:found[2]] + quoted + content[found[3]:], nil
+	return content[:start] + quoted + content[end:], nil
 }
 
 func adoptionTitle(requested, current, preview, id string) string {

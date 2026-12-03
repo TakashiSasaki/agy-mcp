@@ -14,6 +14,7 @@ import (
 
 	"github.com/tphakala/agy-mcp/v2/internal/config"
 	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
+	"github.com/tphakala/agy-mcp/v2/internal/protohelper"
 )
 
 func TestBuildAgyArgsProjectFlag(t *testing.T) {
@@ -300,7 +301,7 @@ func TestStagedRepairPreservesConcurrentBindingChanges(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const cid = "conv-concurrent-change"
-			m, db, _ := stagedDriftFixture(t, cid, defaultCLIProjectID, "", "IDLE", 0)
+			m, db, dir := stagedDriftFixture(t, cid, defaultCLIProjectID, "", "IDLE", 0)
 			project, title, active, ok := m.readSummaryBinding(t.Context(), cid)
 			if !ok || active {
 				t.Fatalf("expected readable idle summary, active=%v ok=%v", active, ok)
@@ -308,7 +309,14 @@ func TestStagedRepairPreservesConcurrentBindingChanges(t *testing.T) {
 			if _, err := db.Exec("UPDATE conversation_summaries SET project_id = ?, title = ? WHERE conversation_id = ?", tc.project, tc.title, cid); err != nil {
 				t.Fatal(err)
 			}
-			observed := adoptionBinding{project: project, title: title}
+			receipt, err := jobstore.ReadCloudSync(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			observed := stagedAdoptionGuard{
+				summary:  adoptionBinding{project: project, title: title},
+				revision: receipt.Revision,
+			}
 			if _, err := m.persistAdoption(t.Context(), m.conversationsDBPath, AdoptConversationInput{
 				ConversationID: cid, Project: workerTestProject, Title: "Target Title",
 			}, &observed); !errors.Is(err, errAdoptionBindingChanged) {
@@ -319,6 +327,175 @@ func TestStagedRepairPreservesConcurrentBindingChanges(t *testing.T) {
 				t.Fatalf("staged repair changed the user's binding to (%q, %q)", project, title)
 			}
 		})
+	}
+}
+
+// Removing the trajectory project check lets a staged receipt undo a move
+// when the summary has reverted but the attached trajectory still has it.
+func TestStagedRepairPreservesDifferentTrajectoryProject(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		explicit bool
+	}{
+		{name: "worker"},
+		{name: "explicit refresh reconciliation", explicit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const cid, otherProject = "conv-trajectory-moved", "different-project"
+			m, db, dir := stagedDriftFixture(t, cid, defaultCLIProjectID, "", "IDLE", 0)
+			writeProjectResources(t, m.projectsDir, "different.json", otherProject, "Different project", projectFileURI(t.TempDir(), ""))
+			trajectory := openStagedTestTrajectory(t, m, cid)
+			data := protohelper.MakeLengthDelimited(trajectoryProjectField, []byte(otherProject))
+			if _, err := trajectory.Exec("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'", data); err != nil {
+				t.Fatal(err)
+			}
+			reconcileStagedTestJobs(t, m, tc.explicit)
+			assertTrajectoryProject(t, trajectory, otherProject)
+			assertStagedSummary(t, db, cid, defaultCLIProjectID, "")
+			requireCloudReceipt(t, dir, jobstore.CloudPending, cloudManualRefresh, 1)
+		})
+	}
+}
+
+// Removing the exact-ID check lets a different registration with the old ID
+// as its display name take over this staged conversation.
+func TestStagedRepairRequiresRecordedProjectID(t *testing.T) {
+	const cid = "conv-retired-project"
+	m, db, _ := stagedDriftFixture(t, cid, defaultCLIProjectID, "", "IDLE", 0)
+	writeProjectResources(t, m.projectsDir, "test.json", "different-project", workerTestProject, projectFileURI(t.TempDir(), ""))
+	reconcileStagedTestJobs(t, m, false)
+	assertStagedSummary(t, db, cid, defaultCLIProjectID, "")
+}
+
+// Removing the revision check makes a leftover old receipt restore a title
+// after a newer turn already settled for the same conversation.
+func TestStagedRepairPreservesNewerConfirmedRevision(t *testing.T) {
+	const cid = "conv-newer-confirmed"
+	m, db, oldDir := stagedDriftFixture(t, cid, workerTestProject, "New Title", "IDLE", 0)
+	trajectory := openStagedTestTrajectory(t, m, cid)
+	moved := protohelper.MakeLengthDelimited(trajectoryProjectField, []byte(workerTestProject))
+	if _, err := trajectory.Exec("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'; INSERT INTO steps VALUES (1), (2)", moved); err != nil {
+		t.Fatal(err)
+	}
+	newRev := conversationRevision{steps: 3, modified: m.now().Add(time.Minute)}
+	newDir := testCloudTerminalJob(t, m, "job-newer", cid, "New Title")
+	if err := jobstore.WriteCloudSync(newDir, jobstore.CloudSync{
+		State: jobstore.CloudPending, Reason: cloudManualRefresh, ConversationID: cid, Title: "New Title",
+		Revision: jobstore.CloudRevision{Steps: newRev.steps, Modified: newRev.modified},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("UPDATE conversation_summaries SET step_count = ?, last_modified_time = ? WHERE conversation_id = ?",
+		newRev.steps, newRev.modified.Format(time.RFC3339Nano), cid); err != nil {
+		t.Fatal(err)
+	}
+	daemonPath := filepath.Join(m.cfg.StateDir, daemonSummariesFile)
+	if err := os.WriteFile(daemonPath, testDaemonConversation(cid, workerTestProject, "New Title", newRev), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reconcileStagedTestJobs(t, m, false)
+	requireCloudReceipt(t, newDir, jobstore.CloudConfirmed, "", 3)
+	requireCloudReceipt(t, oldDir, jobstore.CloudPending, cloudManualRefresh, 1)
+
+	if _, err := db.Exec("UPDATE conversation_summaries SET title = '' WHERE conversation_id = ?", cid); err != nil {
+		t.Fatal(err)
+	}
+	now := newRev.modified.Add(cloudDriftRepairCooldown)
+	m.now = func() time.Time { return now }
+	reconcileStagedTestJobs(t, m, false)
+	assertStagedSummary(t, db, cid, workerTestProject, "")
+}
+
+// Removing the annotation check would restore the staged title to the summary
+// despite an independent nonempty title already stored for the same revision.
+func TestStagedRepairPreservesExistingAnnotationTitle(t *testing.T) {
+	const cid = "conv-existing-annotation"
+	m, db, _ := stagedDriftFixture(t, cid, defaultCLIProjectID, "", "IDLE", 0)
+	dir := filepath.Join(m.cfg.StateDir, "annotations")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, cid+".pbtxt")
+	const annotation = "title:\"New Title\"\ntags:\"keep\"\n"
+	if err := os.WriteFile(path, []byte(annotation), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reconcileStagedTestJobs(t, m, false)
+
+	assertStagedSummary(t, db, cid, defaultCLIProjectID, "")
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != annotation {
+		t.Fatalf("staged repair changed annotation: %q, %v", raw, err)
+	}
+}
+
+// Removing the raw-summary field checks lets repair replace bindings even
+// when only the indexed columns reverted.
+func TestStagedRepairPreservesConflictingRawSummary(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{
+			name: "moved project",
+			raw:  protohelper.MakeLengthDelimited(summaryTrajectoryField, protohelper.MakeLengthDelimited(trajectoryProjectField, []byte("different-project"))),
+		},
+		{
+			name: "edited title",
+			raw:  protohelper.MakeLengthDelimited(summaryAnnotationsField, protohelper.MakeLengthDelimited(annotationTitleField, []byte("New Title"))),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const cid = "conv-raw-summary"
+			m, db, _ := stagedDriftFixture(t, cid, defaultCLIProjectID, "", "IDLE", 0)
+			if _, err := db.Exec("ALTER TABLE conversation_summaries ADD COLUMN raw_summary BLOB"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("UPDATE conversation_summaries SET raw_summary = ? WHERE conversation_id = ?", tc.raw, cid); err != nil {
+				t.Fatal(err)
+			}
+			reconcileStagedTestJobs(t, m, false)
+			assertStagedSummary(t, db, cid, defaultCLIProjectID, "")
+			var raw []byte
+			if err := db.QueryRow("SELECT raw_summary FROM conversation_summaries WHERE conversation_id = ?", cid).Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(raw, tc.raw) {
+				t.Fatal("staged repair replaced conflicting raw summary metadata")
+			}
+		})
+	}
+}
+
+func openStagedTestTrajectory(t *testing.T, m *Manager, cid string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", conversationDBURI(filepath.Join(m.cfg.StateDir, "conversations", cid+".db"), "rw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func reconcileStagedTestJobs(t *testing.T, m *Manager, explicit bool) {
+	t.Helper()
+	jobs, _, err := m.cloudJobs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.reconcileCloudJobs(t.Context(), jobs, explicit); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertStagedSummary(t *testing.T, db *sql.DB, cid, wantProject, wantTitle string) {
+	t.Helper()
+	var project, title string
+	if err := db.QueryRow("SELECT project_id, title FROM conversation_summaries WHERE conversation_id = ?", cid).Scan(&project, &title); err != nil {
+		t.Fatal(err)
+	}
+	if project != wantProject || title != wantTitle {
+		t.Fatalf("summary = (%q, %q), want (%q, %q)", project, title, wantProject, wantTitle)
 	}
 }
 

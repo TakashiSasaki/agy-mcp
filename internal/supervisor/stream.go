@@ -194,7 +194,11 @@ func recordCommandExit(step *streamjson.StepUpdate, telemetry *jobstore.Executio
 	if step.ToolNameOf() != "run_command" || step.State != streamjson.StateDone || step.ToolInfo == nil || seen[step.StepIndex] {
 		return
 	}
-	if code, ok := streamjson.ParseCommandExitCode(step.ToolInfo.Output); ok {
+	var output string
+	if err := json.Unmarshal(step.ToolInfo.Output, &output); err != nil {
+		return
+	}
+	if code, ok := streamjson.ParseCommandExitCode(output); ok {
 		seen[step.StepIndex] = true
 		telemetry.CommandExitObserved++
 		if code != 0 {

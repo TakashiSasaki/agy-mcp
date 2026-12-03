@@ -259,11 +259,15 @@ func TestConsumeStreamRecordsSafeTelemetryWithoutSecrets(t *testing.T) {
 		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","tool_name":"run_command","tool_info":{"name":"run_command","output":"` + header + `Command exited with code 0.\n\nNo output from the command."}}}`,
 		`{"event":"step_update","step_update":{"step_index":3,"state":"DONE","tool_info":{"name":"run_command","output":"` + header + `Command exited with code 2.\n\nCommand output:\nCommand exited with code 0."}}}`,
 		`{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"Done."}}`,
+		`{"event":"step_update","step_update":{"step_index":5,"state":"DONE","tool_info":{"name":"run_command","output":{"native":7}},"usage":{"total_tokens":157}}}`,
 		`{"event":"result","result":{"conversation_id":"conv-telemetry","status":"SUCCESS","response":"Done."}}`,
 	}, "\n") + "\n"
 
 	var out, errBuf bytes.Buffer
 	oc := consumeStream(dir, strings.NewReader(stream), &out)
+	if oc.malformed != 0 || oc.result == nil || oc.result.JobUsage == nil || oc.result.JobUsage.TotalTokens != 157 {
+		t.Fatalf("structured tool output lost a step: malformed=%d, result=%+v", oc.malformed, oc.result)
+	}
 	oc.persist(dir, &errBuf)
 
 	prog, ok := jobstore.ReadProgressDir(dir)
@@ -274,6 +278,10 @@ func TestConsumeStreamRecordsSafeTelemetryWithoutSecrets(t *testing.T) {
 		t.Fatalf("unexpected telemetry counters: %+v", prog.Telemetry)
 	}
 
+	rawEvents, err := os.ReadFile(filepath.Join(dir, jobstore.EventsFile))
+	if err != nil || !bytes.Contains(rawEvents, []byte(`"output":{"native":7}`)) {
+		t.Fatalf("structured tool output lost from raw evidence: %v", err)
+	}
 	rawProg, err := os.ReadFile(filepath.Join(dir, jobstore.ProgressFile))
 	if err != nil {
 		t.Fatal(err)
