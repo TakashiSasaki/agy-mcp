@@ -146,13 +146,15 @@ type Status struct {
 	// that its sign-in expired (issue #214). It never changes State,
 	// FailureReason or Error; the tool layer turns it into recovery advice. Set
 	// only alongside StateFailed and ReasonAgyError.
-	SignInRequired       bool
-	ConversationID       string
-	CloudProjectID       string
-	LocalProjectID       string
-	LocalBindingVerified *bool
-	CloudSyncState       string
-	CloudSyncReason      string
+	SignInRequired        bool
+	ConversationID        string
+	CloudProjectID        string
+	LocalProjectID        string
+	LocalBindingVerified  *bool
+	CloudSyncState        string
+	CloudSyncReason       string
+	CwdOutsideProjectRoot bool
+	CwdWarning            string
 	// Model is the legacy model id agy-mcp resolved for this run and persisted to
 	// meta: the request's model, or AGY_MCP_DEFAULT_MODEL when none was given,
 	// reduced to the id column (see modelID). Empty when neither was set, meaning
@@ -178,6 +180,7 @@ type Status struct {
 	// EffectiveModelSource names the provenance of EffectiveModel
 	// (ModelSourceUnknown when EffectiveModel is nil).
 	EffectiveModelSource string
+	ExecutionTelemetry   *jobstore.ExecutionTelemetry
 	// Partial marks a Result this build cannot vouch for as the complete final
 	// answer. It follows from where the text came from, not from State:
 	//
@@ -290,6 +293,10 @@ func (m *Manager) deriveStatus(id string) (Status, error) {
 	if meta.Cloud != nil {
 		st.CloudProjectID = meta.Cloud.ProjectID
 		st.CloudSyncState = jobstore.CloudPending
+		if meta.Cloud.CwdOutsideProjectRoot {
+			st.CwdOutsideProjectRoot = true
+			st.CwdWarning = cwdOutsideProjectRootWarning(meta.Cloud.ProjectID)
+		}
 		receipt, err := jobstore.ReadCloudSync(dir)
 		if err == nil {
 			st.CloudSyncState, st.CloudSyncReason = receipt.State, receipt.Reason
@@ -324,6 +331,16 @@ func (m *Manager) deriveStatus(id string) (Status, error) {
 		st.ToolName = prog.ToolName
 		st.ProgressUpdatedAt = prog.UpdatedAt
 		st.StepIndex = prog.StepIndex
+		if prog.Telemetry != nil {
+			t := *prog.Telemetry
+			st.ExecutionTelemetry = &t
+		}
+	}
+	if readStderrNotices(dir).backgroundWaitObserved {
+		if st.ExecutionTelemetry == nil {
+			st.ExecutionTelemetry = &jobstore.ExecutionTelemetry{}
+		}
+		st.ExecutionTelemetry.BackgroundWaitObserved = true
 	}
 	reconcileProgressFromEvents(dir, hasProgress, &st)
 
@@ -1426,9 +1443,10 @@ func readStderrCopy(dir string) (shown, raw string, err error) {
 // reduction). An unreadable stderr yields the zero value, which leaves the derived
 // state untouched rather than guessing a failure.
 type stderrNotices struct {
-	backgroundAborted bool // agy killed outstanding background shell tasks at exit (issue #173)
-	printTimeout      bool // agy's own --print-timeout expired with the turn in progress
-	signInRequired    bool // agy reported it needs a sign-in (issue #214)
+	backgroundAborted      bool // agy killed outstanding background shell tasks at exit (issue #173)
+	backgroundWaitObserved bool // agy logged waiting on background task(s) while idle
+	printTimeout           bool // agy's own --print-timeout expired with the turn in progress
+	signInRequired         bool // agy reported it needs a sign-in (issue #214)
 }
 
 func readStderrNotices(dir string) stderrNotices {
@@ -1438,10 +1456,20 @@ func readStderrNotices(dir string) stderrNotices {
 	}
 	tail := trimStderrTail(raw[max(0, len(raw)-errTailBytes):])
 	return stderrNotices{
-		backgroundAborted: matchesBackgroundAbort(raw),
-		printTimeout:      matchesPrintTimeout(tail),
-		signInRequired:    matchesSignInRequired(tail),
+		backgroundAborted:      matchesBackgroundAbort(raw),
+		backgroundWaitObserved: matchesBackgroundIdle(raw),
+		printTimeout:           matchesPrintTimeout(tail),
+		signInRequired:         matchesSignInRequired(tail),
 	}
+}
+
+func matchesBackgroundIdle(stderr string) bool {
+	for line := range strings.Lines(stderr) {
+		if lineHasAll(line, "idle", "background task") {
+			return true
+		}
+	}
+	return false
 }
 
 // markSignInRequired flags an agy_error run whose own output says agy needs a

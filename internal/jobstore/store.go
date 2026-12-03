@@ -112,6 +112,19 @@ func ResultPath(dir string) string   { return filepath.Join(dir, ResultFile) }
 //
 // It is deliberately a separate file rather than a field on Meta. The manager
 // rewrites meta.json after spawning the supervisor (to record the supervisor
+// ExecutionTelemetry records factual, secret-free counters observed from agy's
+// stream-json events and stderr. Absent when unobserved (e.g. legacy jobs).
+type ExecutionTelemetry struct {
+	CommandExitObserved    int  `json:"command_exit_observed" jsonschema:"count of run_command DONE events whose output matched 'Command exited with code N.'"`
+	NonzeroCommandExits    int  `json:"nonzero_command_exits" jsonschema:"count of observed run_command exits where N != 0"`
+	AgentResponseSegments  int  `json:"agent_response_segments" jsonschema:"count of distinct agent_response step indices that emitted text deltas"`
+	BackgroundWaitObserved bool `json:"background_wait_observed" jsonschema:"true when agy stderr logged waiting on outstanding background task(s) while idle"`
+}
+
+// Progress is the supervisor's live view of a job, written to progress.json.
+//
+// It sits in its own file rather than in meta.json for concurrency: the manager
+// updates meta.json once, just after spawning the child (to fill in the child
 // PID), so a supervisor writing the same file would race that update, and no
 // lock could arbitrate it: the two are separate processes. Splitting the file
 // gives each of them a file with exactly one writer, which is what makes the
@@ -127,11 +140,12 @@ type Progress struct {
 	// StepIndex is the last CLI step index, exposed by manager.Status alongside
 	// StepType and UpdatedAt. Repeated ACTIVE updates advance the timestamp as
 	// a heartbeat even when the step index stays the same.
-	StepIndex int       `json:"step_index"`
-	StepType  string    `json:"step_type,omitempty"`
-	StepState string    `json:"step_state,omitempty"`
-	ToolName  string    `json:"tool_name,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
+	StepIndex int                 `json:"step_index"`
+	StepType  string              `json:"step_type,omitempty"`
+	StepState string              `json:"step_state,omitempty"`
+	ToolName  string              `json:"tool_name,omitempty"`
+	Telemetry *ExecutionTelemetry `json:"telemetry,omitempty"`
+	UpdatedAt time.Time           `json:"updated_at"`
 }
 
 // WriteProgressDir atomically rewrites a job's progress file.

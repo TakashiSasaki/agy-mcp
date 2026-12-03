@@ -59,6 +59,8 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 		defer journal.Close()
 	}
 	var prog jobstore.Progress
+	var telemetry jobstore.ExecutionTelemetry
+	seenAgentSteps := make(map[int]bool)
 	stepUsages := make(map[int]streamjson.Usage)
 	for {
 		ev, raw, err := sr.NextRaw()
@@ -123,10 +125,22 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 				// would keep one delta of the step and drop the rest, whichever way it
 				// dedups. TestConsumeStreamAccumulatesChunksWithinOneStep pins exactly that.
 				if su.StepType == streamjson.StepTypeAgentResponse && su.TextDelta != "" {
+					if !seenAgentSteps[su.StepIndex] {
+						seenAgentSteps[su.StepIndex] = true
+						telemetry.AgentResponseSegments++
+					}
 					// A failed append costs partial-result fidelity, nothing more: the
 					// terminal result event is the authoritative response and is written
 					// separately. Losing the stream would be worse than losing this text.
 					_, _ = io.WriteString(out, su.TextDelta)
+				}
+				if su.ToolNameOf() == "run_command" && su.State == streamjson.StateDone && su.ToolInfo != nil && su.ToolInfo.Output != "" {
+					if code, ok := streamjson.ParseCommandExitCode(su.ToolInfo.Output); ok {
+						telemetry.CommandExitObserved++
+						if code != 0 {
+							telemetry.NonzeroCommandExits++
+						}
+					}
 				}
 			}
 		case streamjson.EventResult:
@@ -139,6 +153,8 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 			}
 		}
 		if changed {
+			t := telemetry
+			prog.Telemetry = &t
 			prog.UpdatedAt = now().UTC()
 			// Best effort for the same reason: progress is a hint the manager treats
 			// as absent when unreadable, never a correctness gate.

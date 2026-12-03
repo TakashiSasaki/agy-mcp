@@ -180,11 +180,13 @@ type StartRequest struct {
 
 // Job is the handle returned to callers.
 type Job struct {
-	ID             string
-	ConversationID string
-	State          string // "running"
-	CloudProjectID string
-	CloudSyncState string
+	ID                    string
+	ConversationID        string
+	State                 string // "running"
+	CloudProjectID        string
+	CloudSyncState        string
+	CwdOutsideProjectRoot bool
+	CwdWarning            string
 }
 
 // versionCheckTimeout bounds the `agy --version` probe so a wedged binary

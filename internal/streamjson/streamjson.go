@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
+	"strings"
 )
 
 // Event kinds emitted by agy on the stream-json stream.
@@ -87,9 +89,34 @@ type Init struct {
 }
 
 // ToolInfo carries nested tool invocation metadata emitted on step_update
-// events (e.g. tool_info.name when tool_name is absent).
+// events (e.g. tool_info.name when tool_name is absent). Output is decoded in
+// memory only for conservative exit-code telemetry and is never persisted into
+// job metadata.
 type ToolInfo struct {
-	Name string `json:"name,omitempty"`
+	Name   string `json:"name,omitempty"`
+	Output string `json:"output,omitempty"`
+}
+
+// ParseCommandExitCode conservatively extracts N from a line matching
+// "Command exited with code N." in run_command tool_info.output.
+func ParseCommandExitCode(output string) (int, bool) {
+	for line := range strings.Lines(output) {
+		trimmed := strings.TrimSpace(line)
+		rest, ok := strings.CutPrefix(trimmed, "Command exited with code ")
+		if !ok {
+			continue
+		}
+		numStr, ok := strings.CutSuffix(rest, ".")
+		if !ok || numStr == "" {
+			continue
+		}
+		code, err := strconv.Atoi(numStr)
+		if err != nil {
+			continue
+		}
+		return code, true
+	}
+	return 0, false
 }
 
 // StepUpdate is the payload of a step_update event.

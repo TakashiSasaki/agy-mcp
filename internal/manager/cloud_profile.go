@@ -275,10 +275,57 @@ func (m *Manager) prepareJobLaunch(req StartRequest) (agy string, intent *jobsto
 	return agy, intent, func() { _ = gate.Close() }, nil
 }
 
+func cwdOutsideProjectRootWarning(projectID string) string {
+	return fmt.Sprintf("requested cwd is outside the registered root(s) for cloud project %q; allowed for cross-directory staging, verify project/cwd pairing", projectID)
+}
+
+func pathContainedInRoot(path, root string) bool {
+	if path == "" || root == "" {
+		return false
+	}
+	canonRoot := canonicalProjectRoot(root)
+	canonPath := canonicalProjectRoot(path)
+	rel, err := filepath.Rel(canonRoot, canonPath)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func (m *Manager) isCwdOutsideProjectRoots(cwd, projectID string) bool {
+	if cwd == "" || projectID == "" {
+		return false
+	}
+	dir := m.projectsDir
+	if dir == "" {
+		dir = defaultProjectsConfigDir()
+	}
+	projects, _, _ := discoverRegisteredProjects(dir)
+	var roots []string
+	for _, p := range projects {
+		if p.ID == projectID && p.Root != "" {
+			roots = append(roots, p.Root)
+		}
+	}
+	if len(roots) == 0 {
+		return false
+	}
+	for _, root := range roots {
+		if pathContainedInRoot(cwd, root) {
+			return false
+		}
+	}
+	return true
+}
+
 func startedJob(id, conversationID string, cloud *jobstore.CloudIntent) Job {
 	job := Job{ID: id, ConversationID: conversationID, State: StateRunning}
 	if cloud != nil {
 		job.CloudProjectID, job.CloudSyncState = cloud.ProjectID, jobstore.CloudPending
+		if cloud.CwdOutsideProjectRoot {
+			job.CwdOutsideProjectRoot = true
+			job.CwdWarning = cwdOutsideProjectRootWarning(cloud.ProjectID)
+		}
 	}
 	return job
 }
@@ -318,7 +365,11 @@ func (m *Manager) cloudAdmission(req StartRequest, agy string) (gate *os.File, i
 		return nil, nil, refusedStart("cloud_sync_busy", "retry_same_request", true,
 			fmt.Errorf("maintenance recovery for Remote Control is pending"))
 	}
-	intent = &jobstore.CloudIntent{ProjectID: project.ID, Title: req.Title}
+	intent = &jobstore.CloudIntent{
+		ProjectID:             project.ID,
+		Title:                 req.Title,
+		CwdOutsideProjectRoot: m.isCwdOutsideProjectRoots(req.Cwd, project.ID),
+	}
 	if req.ConversationID != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()

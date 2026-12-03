@@ -256,12 +256,14 @@ func parsePositiveDuration(name, s, example string) (time.Duration, error) {
 }
 
 type runOutput struct {
-	CloudProjectID string              `json:"cloud_project_id,omitempty" jsonschema:"resolved cloud project for the job"`
-	CloudSyncState string              `json:"cloud_sync_state,omitempty" jsonschema:"pending, unavailable, confirmed or failed, separately from execution state"`
-	JobID          string              `json:"job_id" jsonschema:"handle for this run; pass it to agy_wait, agy_status or agy_cancel"`
-	ConversationID string              `json:"conversation_id,omitempty" jsonschema:"conversation this run belongs to; pass it back as conversation_id to continue the thread. A fresh run may omit it if agy has yet to emit its init event within the conversation ID wait budget (default 5s after admission). agy_status reports the ID once available"`
-	State          string              `json:"state" jsonschema:"running for a newly-created job; when idempotency_key replays an existing job, its current running, done, failed or cancelled state. Use agy_wait or agy_status when you need the full terminal result"`
-	Quota          *quotaSummaryOutput `json:"quota,omitempty" jsonschema:"agy quota per group as the server last read it (see agy_usage). Absent when the server has no recent reading; it never waits on agy to produce one"`
+	CloudProjectID        string              `json:"cloud_project_id,omitempty" jsonschema:"resolved cloud project for the job"`
+	CloudSyncState        string              `json:"cloud_sync_state,omitempty" jsonschema:"pending, unavailable, confirmed or failed, separately from execution state"`
+	CwdOutsideProjectRoot bool                `json:"cwd_outside_project_root,omitempty" jsonschema:"true when requested cwd is outside the registered root(s) of cloud_project_id; nonblocking warning for cross-directory staging"`
+	CwdWarning            string              `json:"cwd_warning,omitempty" jsonschema:"nonblocking warning when cwd is outside the registered root(s) of cloud_project_id"`
+	JobID                 string              `json:"job_id" jsonschema:"handle for this run; pass it to agy_wait, agy_status or agy_cancel"`
+	ConversationID        string              `json:"conversation_id,omitempty" jsonschema:"conversation this run belongs to; pass it back as conversation_id to continue the thread. A fresh run may omit it if agy has yet to emit its init event within the conversation ID wait budget (default 5s after admission). agy_status reports the ID once available"`
+	State                 string              `json:"state" jsonschema:"running for a newly-created job; when idempotency_key replays an existing job, its current running, done, failed or cancelled state. Use agy_wait or agy_status when you need the full terminal result"`
+	Quota                 *quotaSummaryOutput `json:"quota,omitempty" jsonschema:"agy quota per group as the server last read it (see agy_usage). Absent when the server has no recent reading; it never waits on agy to produce one"`
 }
 
 type statusInput struct {
@@ -275,21 +277,23 @@ type statusResponse struct {
 }
 
 type statusOutput struct {
-	CloudProjectID       string `json:"cloud_project_id,omitempty" jsonschema:"resolved cloud project intent for the job (requested/resolved target, not proof of local summary DB or cloud sync); absent for jobs created before cloud integration"`
-	LocalProjectID       string `json:"local_project_id,omitempty" jsonschema:"actual project_id observed in conversation_summaries.db for this job's conversation_id when readable; may differ from cloud_project_id if AGY reverted or rebound the summary"`
-	LocalBindingVerified *bool  `json:"local_binding_verified,omitempty" jsonschema:"whether conversation_summaries.db was readable and its project_id matched cloud_project_id (true=matched, false=readable mismatch, absent=unreadable, unknown conversation_id, or non-cloud job)"`
-	CloudSyncState       string `json:"cloud_sync_state,omitempty" jsonschema:"pending, unavailable, confirmed or failed; pending is NOT cloud sync completion, and only confirmed means the Remote Control daemon summary covers this job's persisted revision"`
-	CloudSyncReason      string `json:"cloud_sync_reason,omitempty" jsonschema:"reason for a pending, unavailable or failed sync observation"`
-	TaskLabel            string `json:"task_label,omitempty" jsonschema:"caller-supplied label for recovering and identifying the job"`
-	ResultAvailable      bool   `json:"result_available" jsonschema:"whether this job currently has recoverable result text"`
-	ResultIncluded       bool   `json:"result_included" jsonschema:"whether result text is included in this response"`
-	NextAction           string `json:"next_action" jsonschema:"advisory next operation; inspect partial results and user authorization before resuming or retrying work"`
-	ProgressUpdatedAt    string `json:"progress_updated_at,omitempty" jsonschema:"UTC RFC 3339 timestamp of the last CLI progress update; absence means unknown, and silence is not proof the process is stuck"`
-	StepIndex            int    `json:"step_index,omitempty" jsonschema:"last CLI step index when available; terminal jobs retain their last recorded step"`
-	State                string `json:"state" jsonschema:"running, done, failed or cancelled"`
-	Elapsed              string `json:"elapsed" jsonschema:"wall-clock time the job has run, frozen at completion once terminal"`
-	Result               string `json:"result,omitempty" jsonschema:"the delegated agent's output. Set on any terminal state whose text could be recovered, so a failed or cancelled job can carry one too; read it in those states rather than discarding it, but check partial first. A running job carries none even once it has produced text, so collect the result once the state is terminal"`
-	Error                string `json:"error,omitempty" jsonschema:"why the job failed; present only when state is failed"`
+	CloudProjectID        string `json:"cloud_project_id,omitempty" jsonschema:"resolved cloud project intent for the job (requested/resolved target, not proof of local summary DB or cloud sync); absent for jobs created before cloud integration"`
+	LocalProjectID        string `json:"local_project_id,omitempty" jsonschema:"actual project_id observed in conversation_summaries.db for this job's conversation_id when readable; may differ from cloud_project_id if AGY reverted or rebound the summary"`
+	LocalBindingVerified  *bool  `json:"local_binding_verified,omitempty" jsonschema:"whether conversation_summaries.db was readable and its project_id matched cloud_project_id (true=matched, false=readable mismatch, absent=unreadable, unknown conversation_id, or non-cloud job)"`
+	CloudSyncState        string `json:"cloud_sync_state,omitempty" jsonschema:"pending, unavailable, confirmed or failed; pending is NOT cloud sync completion, and only confirmed means the Remote Control daemon summary covers this job's persisted revision"`
+	CloudSyncReason       string `json:"cloud_sync_reason,omitempty" jsonschema:"reason for a pending, unavailable or failed sync observation"`
+	CwdOutsideProjectRoot bool   `json:"cwd_outside_project_root,omitempty" jsonschema:"true when requested cwd is outside the registered root(s) of cloud_project_id; nonblocking warning for cross-directory staging"`
+	CwdWarning            string `json:"cwd_warning,omitempty" jsonschema:"nonblocking warning when cwd is outside the registered root(s) of cloud_project_id"`
+	TaskLabel             string `json:"task_label,omitempty" jsonschema:"caller-supplied label for recovering and identifying the job"`
+	ResultAvailable       bool   `json:"result_available" jsonschema:"whether this job currently has recoverable result text"`
+	ResultIncluded        bool   `json:"result_included" jsonschema:"whether result text is included in this response"`
+	NextAction            string `json:"next_action" jsonschema:"advisory next operation; inspect partial results and user authorization before resuming or retrying work"`
+	ProgressUpdatedAt     string `json:"progress_updated_at,omitempty" jsonschema:"UTC RFC 3339 timestamp of the last CLI progress update; absence means unknown, and silence is not proof the process is stuck"`
+	StepIndex             int    `json:"step_index,omitempty" jsonschema:"last CLI step index when available; terminal jobs retain their last recorded step"`
+	State                 string `json:"state" jsonschema:"running, done, failed or cancelled"`
+	Elapsed               string `json:"elapsed" jsonschema:"wall-clock time the job has run, frozen at completion once terminal"`
+	Result                string `json:"result,omitempty" jsonschema:"the delegated agent's output. Set on any terminal state whose text could be recovered, so a failed or cancelled job can carry one too; read it in those states rather than discarding it, but check partial first. A running job carries none even once it has produced text, so collect the result once the state is terminal"`
+	Error                 string `json:"error,omitempty" jsonschema:"why the job failed; present only when state is failed"`
 	// FailureReason classifies a failure so a caller can branch on the cause
 	// without scraping Error; see manager's Reason constants.
 	FailureReason string `json:"failure_reason,omitempty" jsonschema:"a stable, machine-readable category for why the job failed, so a caller can branch on the cause without parsing error. Present only when state is failed. One of: quota_exhausted (agy hit a provider quota, rate-limit or AI credits wall; this is transient: wait for the quota to reset before retrying (error carries the reset time when agy's message gives one, and agy_usage reports quota reset times), and recovery spells this out when no partial result was returned; when retryable is false, recovery says to wait for a reset only when error names one, and otherwise to fix the cause), timeout (the run outlived its timeout: agy-mcp killed it, or agy's own --print-timeout expired mid-turn and agy returned only what it had, possibly nothing), spawn_failed (the agy binary could not be started, or a legacy 127 marker has no matching process receipt), agy_error (agy itself reported an error, exited non-zero, or returned an indeterminate result), interrupted (the job process vanished without writing a result), background_aborted (agy ended the run itself (a clean exit, a job recovered from its result after its supervisor died, or, from agy 1.5.0, its own --print-timeout expiring while it waited on them), and its output shows it went idle with outstanding background shell tasks and killed them, so the response is only progress narration rather than completed work; re-run with any verification in the foreground rather than as a background task), unknown (a failure fitting none of the above, for example its output could not be read). The set is closed: treat any value you do not recognize as unknown. Absent on running, done and cancelled jobs"`
@@ -327,13 +331,14 @@ type statusOutput struct {
 	JobUsage   *usageOutput `json:"job_usage,omitempty" jsonschema:"token accounting spent specifically within this job's execution (useful for cost comparison)"`
 	UsageScope string       `json:"usage_scope,omitempty" jsonschema:"scope of usage: 'job' for fresh single-turn runs, 'conversation_cumulative' for resumed/multi-turn conversations"`
 	// Git and workspace execution metadata
-	ExecutionCwd     string                     `json:"execution_cwd,omitempty" jsonschema:"absolute working directory where the job was executed"`
-	GitBranch        string                     `json:"git_branch,omitempty" jsonschema:"git branch of execution_cwd when inside a git repository"`
-	GitHead          string                     `json:"git_head,omitempty" jsonschema:"git commit SHA of execution_cwd when inside a git repository"`
-	GitDirty         *bool                      `json:"git_dirty,omitempty" jsonschema:"true when the git worktree at execution_cwd has uncommitted changes"`
-	EndGitBranch     string                     `json:"end_git_branch,omitempty" jsonschema:"git branch of execution_cwd observed when the job reached a terminal state"`
-	EndGitHead       string                     `json:"end_git_head,omitempty" jsonschema:"full Git commit object ID of execution_cwd observed when the job reached a terminal state; pass directly as expected_git_head to follow-up jobs"`
-	GitChangeSummary *jobstore.GitChangeSummary `json:"git_change_summary,omitempty" jsonschema:"grounded before/after Git change summary for execution_cwd observed on terminal jobs; omits uncommitted diff counts when the worktree was already dirty or unknown at start"`
+	ExecutionCwd       string                       `json:"execution_cwd,omitempty" jsonschema:"absolute working directory where the job was executed"`
+	GitBranch          string                       `json:"git_branch,omitempty" jsonschema:"git branch of execution_cwd when inside a git repository"`
+	GitHead            string                       `json:"git_head,omitempty" jsonschema:"git commit SHA of execution_cwd when inside a git repository"`
+	GitDirty           *bool                        `json:"git_dirty,omitempty" jsonschema:"true when the git worktree at execution_cwd has uncommitted changes"`
+	EndGitBranch       string                       `json:"end_git_branch,omitempty" jsonschema:"git branch of execution_cwd observed when the job reached a terminal state"`
+	EndGitHead         string                       `json:"end_git_head,omitempty" jsonschema:"full Git commit object ID of execution_cwd observed when the job reached a terminal state; pass directly as expected_git_head to follow-up jobs"`
+	GitChangeSummary   *jobstore.GitChangeSummary   `json:"git_change_summary,omitempty" jsonschema:"grounded before/after Git change summary for execution_cwd observed on terminal jobs; omits uncommitted diff counts when the worktree was already dirty or unknown at start"`
+	ExecutionTelemetry *jobstore.ExecutionTelemetry `json:"execution_telemetry,omitempty" jsonschema:"best-effort factual execution counters observed from stream-json events and stderr (command_exit_observed, nonzero_command_exits, agent_response_segments, background_wait_observed); absent when unobserved. Observational only; state=done and agy_verification remain authoritative"`
 	// StepType answers "what is it doing" for a running job, which is the whole
 	// point of polling one. It reaches the wire as well as the progress
 	// notification because Claude Code never surfaces notifications to the model.
@@ -378,42 +383,45 @@ func toStatusOutput(st manager.Status) statusOutput {
 		selectedSource = manager.ModelSourceCLIInit
 	}
 	out := statusOutput{
-		CloudProjectID:       st.CloudProjectID,
-		LocalProjectID:       st.LocalProjectID,
-		LocalBindingVerified: st.LocalBindingVerified,
-		CloudSyncState:       st.CloudSyncState,
-		CloudSyncReason:      st.CloudSyncReason,
-		TaskLabel:            st.TaskLabel,
-		ResultAvailable:      st.Result != "",
-		ResultIncluded:       st.Result != "",
-		NextAction:           statusNextAction(st),
-		ProgressUpdatedAt:    formatQuotaTime(st.ProgressUpdatedAt),
-		StepIndex:            st.StepIndex,
-		State:                st.State,
-		Elapsed:              st.Elapsed.Round(time.Second).String(),
-		Result:               st.Result,
-		Error:                st.Error,
-		FailureReason:        st.FailureReason,
-		Retryable:            st.Retryable,
-		ErrorID:              st.ErrorID,
-		ConversationID:       st.ConversationID,
-		Model:                st.Model,
-		RequestedModel:       st.RequestedModel,
-		SelectedModel:        st.SelectedModel,
-		SelectedModelSource:  selectedSource,
-		EffectiveModel:       st.EffectiveModel,
-		EffectiveModelSource: effectiveSource,
-		Partial:              st.Partial,
-		NumTurns:             st.NumTurns,
-		StepType:             st.StepType,
-		ToolName:             st.ToolName,
-		ExecutionCwd:         st.ExecutionCwd,
-		GitBranch:            st.GitBranch,
-		GitHead:              st.GitHead,
-		GitDirty:             st.GitDirty,
-		EndGitBranch:         st.EndGitBranch,
-		EndGitHead:           st.EndGitHead,
-		GitChangeSummary:     st.GitChangeSummary,
+		CloudProjectID:        st.CloudProjectID,
+		LocalProjectID:        st.LocalProjectID,
+		LocalBindingVerified:  st.LocalBindingVerified,
+		CloudSyncState:        st.CloudSyncState,
+		CloudSyncReason:       st.CloudSyncReason,
+		CwdOutsideProjectRoot: st.CwdOutsideProjectRoot,
+		CwdWarning:            st.CwdWarning,
+		TaskLabel:             st.TaskLabel,
+		ResultAvailable:       st.Result != "",
+		ResultIncluded:        st.Result != "",
+		NextAction:            statusNextAction(st),
+		ProgressUpdatedAt:     formatQuotaTime(st.ProgressUpdatedAt),
+		StepIndex:             st.StepIndex,
+		State:                 st.State,
+		Elapsed:               st.Elapsed.Round(time.Second).String(),
+		Result:                st.Result,
+		Error:                 st.Error,
+		FailureReason:         st.FailureReason,
+		Retryable:             st.Retryable,
+		ErrorID:               st.ErrorID,
+		ConversationID:        st.ConversationID,
+		Model:                 st.Model,
+		RequestedModel:        st.RequestedModel,
+		SelectedModel:         st.SelectedModel,
+		SelectedModelSource:   selectedSource,
+		EffectiveModel:        st.EffectiveModel,
+		EffectiveModelSource:  effectiveSource,
+		Partial:               st.Partial,
+		NumTurns:              st.NumTurns,
+		StepType:              st.StepType,
+		ToolName:              st.ToolName,
+		ExecutionCwd:          st.ExecutionCwd,
+		GitBranch:             st.GitBranch,
+		GitHead:               st.GitHead,
+		GitDirty:              st.GitDirty,
+		EndGitBranch:          st.EndGitBranch,
+		EndGitHead:            st.EndGitHead,
+		GitChangeSummary:      st.GitChangeSummary,
+		ExecutionTelemetry:    st.ExecutionTelemetry,
 	}
 	if u := st.Usage; u != nil {
 		out.Usage = &usageOutput{
@@ -759,7 +767,8 @@ func newServerWithJobStarter(mgr *manager.Manager, logger *log.Logger, start fun
 		// extra because they were reading the status anyway. (list_sessions reports
 		// conversation ids too, but those come from agy's own cache, not from a run.)
 		return nil, runOutput{JobID: job.ID, ConversationID: mgr.AwaitConversationID(ctx, job), State: job.State,
-			Quota: quotaFor(mgr), CloudProjectID: job.CloudProjectID, CloudSyncState: job.CloudSyncState}, nil
+			Quota: quotaFor(mgr), CloudProjectID: job.CloudProjectID, CloudSyncState: job.CloudSyncState,
+			CwdOutsideProjectRoot: job.CwdOutsideProjectRoot, CwdWarning: job.CwdWarning}, nil
 	})
 
 	addTool(s, &mcp.Tool{

@@ -246,3 +246,44 @@ func TestPersistWritesNoResultFileWhenNoneReached(t *testing.T) {
 		t.Fatalf("stderr = %q, want nothing for a clean partial run", errBuf.String())
 	}
 }
+
+func TestConsumeStreamRecordsSafeTelemetryWithoutSecrets(t *testing.T) {
+	dir := t.TempDir()
+	const secret = "SECRET_API_KEY_DO_NOT_PERSIST=sk-test-999"
+	stream := strings.Join([]string{
+		`{"event":"init","conversation_id":"conv-telemetry","init":{"model":"gemini-test"}}`,
+		`{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Checking "}}`,
+		`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"tests."}}`,
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","tool_name":"run_command","tool_info":{"name":"run_command","output":"` + secret + `\nCommand exited with code 0."}}}`,
+		`{"event":"step_update","step_update":{"step_index":3,"state":"DONE","tool_info":{"name":"run_command","output":"Command exited with code 2."}}}`,
+		`{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"Done."}}`,
+		`{"event":"result","result":{"conversation_id":"conv-telemetry","status":"SUCCESS","response":"Done."}}`,
+	}, "\n") + "\n"
+
+	var out, errBuf bytes.Buffer
+	oc := consumeStream(dir, strings.NewReader(stream), &out)
+	oc.persist(dir, &errBuf)
+
+	prog, ok := jobstore.ReadProgressDir(dir)
+	if !ok || prog.Telemetry == nil {
+		t.Fatalf("expected observed telemetry in progress.json, got ok=%v prog=%+v", ok, prog)
+	}
+	if prog.Telemetry.CommandExitObserved != 2 || prog.Telemetry.NonzeroCommandExits != 1 || prog.Telemetry.AgentResponseSegments != 2 {
+		t.Fatalf("unexpected telemetry counters: %+v", prog.Telemetry)
+	}
+
+	rawProg, err := os.ReadFile(filepath.Join(dir, jobstore.ProgressFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawProg), secret) || strings.Contains(string(rawProg), "sk-test-999") {
+		t.Fatalf("progress.json leaked raw command output secret: %s", rawProg)
+	}
+	rawResult, err := os.ReadFile(filepath.Join(dir, jobstore.ResultFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawResult), secret) || strings.Contains(string(rawResult), "sk-test-999") {
+		t.Fatalf("result.json leaked raw command output secret: %s", rawResult)
+	}
+}

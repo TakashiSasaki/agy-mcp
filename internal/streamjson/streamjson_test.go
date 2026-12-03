@@ -722,3 +722,26 @@ func TestErrorResult(t *testing.T) {
 		})
 	}
 }
+
+func TestParseCommandExitCode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		output   string
+		wantCode int
+		wantOK   bool
+	}{
+		{name: "zero", output: "Command exited with code 0.", wantCode: 0, wantOK: true},
+		{name: "nonzero", output: "SECRET=token\nCommand exited with code 2.\n", wantCode: 2, wantOK: true},
+		{name: "negative", output: "Command exited with code -1.", wantCode: -1, wantOK: true},
+		{name: "inline prefix ignored", output: "echo Command exited with code 1.", wantOK: false},
+		{name: "missing period", output: "Command exited with code 0", wantOK: false},
+		{name: "non-numeric", output: "Command exited with code abc.", wantOK: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, ok := ParseCommandExitCode(tc.output)
+			if ok != tc.wantOK || (ok && code != tc.wantCode) {
+				t.Fatalf("ParseCommandExitCode(%q) = (%d, %v), want (%d, %v)", tc.output, code, ok, tc.wantCode, tc.wantOK)
+			}
+		})
+	}
+}

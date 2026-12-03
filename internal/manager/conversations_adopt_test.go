@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tphakala/agy-mcp/v2/internal/config"
 	"github.com/tphakala/agy-mcp/v2/internal/protohelper"
 	_ "modernc.org/sqlite"
 )
@@ -427,5 +428,39 @@ func TestAdoptConversationRequiresConversationID(t *testing.T) {
 	})
 	if err == nil || err.Error() != "conversation_id is required" {
 		t.Errorf("expected 'conversation_id is required', got %v", err)
+	}
+}
+
+func TestRestartSyncDaemonCooldownUsesEffectiveLast(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 10, 0, time.UTC)
+	mgr := New(config.Config{StateDir: t.TempDir()})
+	mgr.now = func() time.Time { return now }
+	if err := os.MkdirAll(mgr.cloudDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a restart recorded 6s ago in the persistent journal by a previous
+	// server process, while this process's in-memory m.lastDaemonRestart is zero.
+	if err := mgr.writeCloudJSON(cloudJournalFile, cloudMaintenance{LastRestart: now.Add(-6 * time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	mgr.SetRestartDaemonCmdForTest(func(context.Context) error {
+		calls.Add(1)
+		return nil
+	})
+
+	restarted, reason, _, err := mgr.restartSyncDaemon(t.Context(), false, true, nil)
+	if err != nil {
+		t.Fatalf("restartSyncDaemon: %v", err)
+	}
+	if restarted {
+		t.Fatal("expected cooldown to debounce restart")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 restart calls, got %d", calls.Load())
+	}
+	want := "debounced restart: last restart was 6s ago (cooldown 9s remaining)"
+	if reason != want {
+		t.Fatalf("reason = %q, want %q", reason, want)
 	}
 }

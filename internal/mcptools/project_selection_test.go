@@ -216,6 +216,37 @@ func TestCloudProjectChoicesOrderDuplicatesByActivity(t *testing.T) {
 	}
 }
 
+func TestCloudProjectChoicesPreservePreferredDuplicateMetadataAndRFC3339Order(t *testing.T) {
+	choices := cloudProjectChoices([]manager.ProjectInfo{
+		{
+			ID:                 "proj-tz-older",
+			Name:               "agy-mcp",
+			Root:               "/data/agy-mcp",
+			ConversationCount:  5,
+			LastActiveTime:     "2026-11-22T06:00:00+02:00", // 04:00Z
+			DuplicateRootCount: 2,
+		},
+		{
+			ID:                 "proj-utc-newer",
+			Name:               "agy-mcp",
+			Root:               "/data/agy-mcp",
+			ConversationCount:  5,
+			LastActiveTime:     "2026-11-22T05:00:00Z", // 05:00Z (newer than 06:00+02:00)
+			Preferred:          true,
+			DuplicateRootCount: 2,
+		},
+	}, "agy-mcp")
+	if len(choices) != 2 {
+		t.Fatalf("got %d choices, want 2", len(choices))
+	}
+	if choices[0].ID != "proj-utc-newer" || !choices[0].Preferred || choices[0].DuplicateRootCount != 2 {
+		t.Fatalf("expected RFC3339 newer preferred choice first with duplicate metadata: %+v", choices[0])
+	}
+	if choices[1].ID != "proj-tz-older" || choices[1].Preferred || choices[1].DuplicateRootCount != 2 {
+		t.Fatalf("expected older choice second with duplicate_root_count=2: %+v", choices[1])
+	}
+}
+
 func assertProjectForm(t *testing.T, req *mcp.ElicitRequest) {
 	t.Helper()
 	data, err := json.Marshal(req.Params.RequestedSchema)
