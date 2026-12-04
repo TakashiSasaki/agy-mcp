@@ -300,7 +300,7 @@ func (m *Manager) ListConversations(in ListConversationsInput) (*ListConversatio
 				target := daemonConversation{project: projectID.String, title: title.String, revision: revision.latest(cliSummaries[cid].revision)}
 				syncState = daemonConversationState(daemonSummaries, cid, target)
 			}
-		} else if projectID.String == "default-cli-project" {
+		} else if projectID.String == defaultCLIProjectID {
 			syncScope = "cli_default"
 		}
 
@@ -480,7 +480,7 @@ func (m *Manager) restartSyncDaemon(ctx context.Context, force, managed bool, pr
 	}
 	if !force && now.Sub(last) < cooldown {
 		rem := cooldown - now.Sub(last)
-		return false, fmt.Sprintf("debounced restart: last restart was %v ago (cooldown %v remaining)", now.Sub(m.lastDaemonRestart).Round(time.Second), rem.Round(time.Second)), 0, nil
+		return false, fmt.Sprintf("debounced restart: last restart was %v ago (cooldown %v remaining)", now.Sub(last).Round(time.Second), rem.Round(time.Second)), 0, nil
 	}
 
 	if managed || !force {

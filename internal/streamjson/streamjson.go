@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
+	"strings"
 )
 
 // Event kinds emitted by agy on the stream-json stream.
@@ -87,9 +89,67 @@ type Init struct {
 }
 
 // ToolInfo carries nested tool invocation metadata emitted on step_update
-// events (e.g. tool_info.name when tool_name is absent).
+// events (e.g. tool_info.name when tool_name is absent). Output is decoded in
+// memory only for conservative exit-code telemetry and is never persisted into
+// job metadata.
 type ToolInfo struct {
-	Name string `json:"name,omitempty"`
+	Name   string          `json:"name,omitempty"`
+	Output json.RawMessage `json:"output,omitempty"`
+}
+
+const (
+	maxCommandHeaderBytes = 4096
+	maxCommandHeaderLines = 16
+)
+
+// ParseCommandExitCode conservatively extracts N from the trusted AGY
+// preamble before the "Command output:" separator in run_command
+// tool_info.output (MEASURED against agy 1.5.20:
+// "Created At: ...\nCompleted At: ...\nCommand exited with code N.\n\nCommand output:\n...").
+// Arbitrary command stdout after "Command output:" or outputs lacking the
+// structured AGY header are never scanned.
+func ParseCommandExitCode(output string) (int, bool) {
+	header := output
+	if len(header) > maxCommandHeaderBytes {
+		header = header[:maxCommandHeaderBytes]
+	}
+	var sawCreatedAt, sawCompletedAt bool
+	lineCount := 0
+	for rawLine := range strings.Lines(header) {
+		lineCount++
+		if lineCount > maxCommandHeaderLines {
+			break
+		}
+		line := strings.TrimRight(rawLine, "\r\n")
+		if line == "Command output:" {
+			break
+		}
+		if strings.HasPrefix(line, "Created At: ") {
+			sawCreatedAt = true
+			continue
+		}
+		if strings.HasPrefix(line, "Completed At: ") {
+			sawCompletedAt = true
+			continue
+		}
+		if !sawCreatedAt || !sawCompletedAt {
+			continue
+		}
+		rest, ok := strings.CutPrefix(line, "Command exited with code ")
+		if !ok {
+			continue
+		}
+		numStr, ok := strings.CutSuffix(rest, ".")
+		if !ok || numStr == "" {
+			continue
+		}
+		code, err := strconv.Atoi(numStr)
+		if err != nil {
+			continue
+		}
+		return code, true
+	}
+	return 0, false
 }
 
 // StepUpdate is the payload of a step_update event.

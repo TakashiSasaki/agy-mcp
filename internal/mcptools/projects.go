@@ -92,7 +92,8 @@ func registerProjects(s *toolServer, mgr *manager.Manager) {
 		if in.Compact {
 			seen := make(map[string]int)
 			compact := make([]compactProjectInfo, 0, len(projs))
-			for _, p := range projs {
+			for i := range projs {
+				p := &projs[i]
 				if idx, exists := seen[p.ID]; exists {
 					if !slices.Contains(compact[idx].Roots, p.Root) {
 						compact[idx].Roots = append(compact[idx].Roots, p.Root)

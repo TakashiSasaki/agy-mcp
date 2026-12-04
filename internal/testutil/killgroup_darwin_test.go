@@ -23,6 +23,16 @@ func TestKillProcessGroupReturnsWhenOnlyZombiesRemain(t *testing.T) {
 		_ = cmd.Wait()
 	})
 
+	observe, err := ObserveProcess(cmd.Process.Pid)
+	if err != nil {
+		t.Fatalf("observe child: %v", err)
+	}
+	if live, err := observe(); err != nil || !live {
+		t.Fatalf("child was not observed running before the signal: live=%t, %v", live, err)
+	}
 	// Not reaped until cleanup, so after the SIGKILL the leader is a zombie.
 	KillProcessGroup(t, cmd.Process.Pid, 10*time.Second)
+	if live, err := observe(); err != nil || live {
+		t.Fatalf("unreaped child should have stopped executing: live=%t, %v", live, err)
+	}
 }

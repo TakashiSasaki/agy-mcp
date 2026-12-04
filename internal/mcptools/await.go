@@ -74,11 +74,12 @@ func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manage
 		// Name the step agy is on when the stream has reported one, so the message
 		// says what the run is doing rather than only how long it has been at it.
 		msg := fmt.Sprintf("job %s running (%s)", jobID, sec)
-		if st.State != manager.StateRunning {
+		switch {
+		case st.State != manager.StateRunning:
 			msg = fmt.Sprintf("job %s execution %s; cloud sync %s", jobID, st.State, st.CloudSyncState)
-		} else if st.StepType == "tool" && st.ToolName != "" {
+		case st.StepType == "tool" && st.ToolName != "":
 			msg += fmt.Sprintf(": %s (step %d)", st.ToolName, st.StepIndex)
-		} else if st.StepType != "" {
+		case st.StepType != "":
 			msg += fmt.Sprintf(": %s (step %d)", st.StepType, st.StepIndex)
 		}
 		_ = req.Session.NotifyProgress(nctx, &mcp.ProgressNotificationParams{
@@ -107,6 +108,7 @@ func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manage
 		}
 		return runSyncOutput{}, fmt.Errorf("job %s status read failed: %w", jobID, err)
 	}
+	mgr.ObserveLocalBindingForResponse(ctx, &st)
 	out := runSyncOutput{JobID: jobID, statusOutput: toStatusOutput(st)}
 	out.Quota = quotaFor(mgr)
 	include := includeResult == nil || *includeResult
@@ -127,21 +129,24 @@ func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manage
 		// (the tool description is far away by then). Saying the job is still running
 		// also has to be unambiguous, or a caller reads "not done" as "failed" and
 		// re-sends the same prompt, paying for the work twice.
-		detail := ""
-		if st.StepType == "tool" && st.ToolName != "" {
-			detail = fmt.Sprintf(" Last tool: %s (step %d).", st.ToolName, st.StepIndex)
-		} else if st.StepType != "" && st.ToolName != "" {
-			detail = fmt.Sprintf(" Last activity: %s (step %d; last tool: %s).", st.StepType, st.StepIndex, st.ToolName)
-		} else if st.StepType != "" {
-			detail = fmt.Sprintf(" Last activity: %s (step %d).", st.StepType, st.StepIndex)
-		} else if st.ToolName != "" {
-			detail = fmt.Sprintf(" Last tool: %s (step %d).", st.ToolName, st.StepIndex)
-		}
-		out.Note = fmt.Sprintf("wait cap reached; this is not a failure, the job is still running.%s Call agy_wait with this job_id to block until it finishes, or agy_status to check it now. Do not re-send the prompt.", detail)
+		out.Note = fmt.Sprintf("wait cap reached; this is not a failure, the job is still running.%s Call agy_wait with this job_id to block until it finishes, or agy_status to check it now. Do not re-send the prompt.", waitActivityDetail(&st))
 	} else if !terminal {
 		out.Note = "execution finished. Cloud confirmation is still pending and may require an explicit Remote Control refresh."
 	}
 	return out, nil
+}
+
+func waitActivityDetail(st *manager.Status) string {
+	switch {
+	case st.ToolName != "" && (st.StepType == "tool" || st.StepType == ""):
+		return fmt.Sprintf(" Last tool: %s (step %d).", st.ToolName, st.StepIndex)
+	case st.StepType != "" && st.ToolName != "":
+		return fmt.Sprintf(" Last activity: %s (step %d; last tool: %s).", st.StepType, st.StepIndex, st.ToolName)
+	case st.StepType != "":
+		return fmt.Sprintf(" Last activity: %s (step %d).", st.StepType, st.StepIndex)
+	default:
+		return ""
+	}
 }
 
 // markCollected records that this tool is returning the job's terminal

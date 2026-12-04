@@ -42,6 +42,8 @@ type Manager struct {
 	conversationsDBPath string     // path to conversation_summaries.db; injectable for tests
 	daemonRestartMu     sync.Mutex
 	lastDaemonRestart   time.Time
+	cloudDriftMu        sync.Mutex
+	cloudDriftCooldown  map[string]time.Time
 	restartDaemonCmd    func(context.Context, func(context.Context) error) (bool, error)
 	admitMu             sync.Mutex
 	idemMu              sync.Mutex
@@ -178,11 +180,13 @@ type StartRequest struct {
 
 // Job is the handle returned to callers.
 type Job struct {
-	ID             string
-	ConversationID string
-	State          string // "running"
-	CloudProjectID string
-	CloudSyncState string
+	ID                    string
+	ConversationID        string
+	State                 string // "running"
+	CloudProjectID        string
+	CloudSyncState        string
+	CwdOutsideProjectRoot bool
+	CwdWarning            string
 }
 
 // versionCheckTimeout bounds the `agy --version` probe so a wedged binary
@@ -596,7 +600,8 @@ func (m *Manager) findIdempotentJob(req StartRequest, args []string) (Job, bool,
 			return Job{}, false, fmt.Errorf("read job %s status for idempotency_key %q: %w", id, req.IdempotencyKey, err)
 		}
 		return Job{ID: id, ConversationID: st.ConversationID, State: st.State,
-			CloudProjectID: st.CloudProjectID, CloudSyncState: st.CloudSyncState}, true, nil
+			CloudProjectID: st.CloudProjectID, CloudSyncState: st.CloudSyncState,
+			CwdOutsideProjectRoot: st.CwdOutsideProjectRoot, CwdWarning: st.CwdWarning}, true, nil
 	}
 	return Job{}, false, scanErr
 }
@@ -767,7 +772,6 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	if err != nil {
 		return Job{}, err
 	}
-	args = buildAgyArgs(req)
 
 	// After the replay check on purpose: a retry of a job that already exists must
 	// return it whatever its priority and the quota are now. A refusal creates
@@ -784,6 +788,11 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		return Job{}, err
 	}
 	defer releaseLaunch()
+	var projectID string
+	if cloud != nil {
+		projectID = cloud.ProjectID
+	}
+	args = buildAgyArgsWithProject(req, projectID)
 
 	// Serialize shared-store admission across sibling agy-mcp processes so
 	// live-job cap, conversation busy, workspace lock checks, and durable PID
@@ -800,39 +809,9 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	}()
 
 	wsKey, wsMode := resolveWorkspaceLock(req.Cwd, req.WorkspaceLock)
-	live, err := m.scanLiveJobs(req.ConversationID, req.Cwd, wsKey, wsMode)
+	key, err := m.reserveJobSlot(req, wsKey, wsMode)
 	if err != nil {
 		return Job{}, err
-	}
-	if live.ConversationBusy {
-		return Job{}, refusedStart("conversation_busy", "wait_for_conversation", true, fmt.Errorf("another agy job is already running on conversation %s; wait for it to finish or start a fresh run instead", req.ConversationID))
-	}
-	if live.WorkspaceBusy {
-		return Job{}, refusedStart("workspace_busy", "wait_for_workspace", true, fmt.Errorf("another agy job (%s) is already running in workspace %s; wait for it to finish, use a separate worktree, or pass workspace_lock \"shared\" for concurrent read-only runs", live.BlockingJobID, req.Cwd))
-	}
-	if live.Count >= m.gate.cap() {
-		return Job{}, refusedStart("capacity_exceeded", "wait_for_capacity", true, fmt.Errorf("agy-mcp is at its shared concurrency cap of %d running job(s); retry once one finishes", m.gate.cap()))
-	}
-
-	key := keyFor(req)
-	outcome, err := m.admit(key)
-	if err != nil {
-		// The cross-process lock could not be established (e.g. the locks dir is
-		// unwritable). Fail closed: starting without it could let a sibling process
-		// run a conflicting same-conversation job.
-		return Job{}, fmt.Errorf("acquire cross-process lock for this conversation: %w", err)
-	}
-	switch outcome {
-	case acquireOK:
-		// Slot and conversation lock reserved; proceed below.
-	case acquireKeyBusy:
-		return Job{}, refusedStart("conversation_busy", "wait_for_conversation", true, fmt.Errorf("another agy job is already running on conversation %s; wait for it to finish or start a fresh run instead", req.ConversationID))
-	case acquireAtCap:
-		return Job{}, refusedStart("capacity_exceeded", "wait_for_capacity", true, fmt.Errorf("agy-mcp is at its shared concurrency cap of %d running job(s); retry once one finishes", m.gate.cap()))
-	default:
-		// Fail closed: a future acquireOutcome must never fall through and start a
-		// job without a reserved slot or key.
-		return Job{}, fmt.Errorf("internal admission error: unknown acquire outcome %d", outcome)
 	}
 
 	id, err := newID()
@@ -975,6 +954,45 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	// is AwaitConversationID's job, paid only by the caller that reports the id in
 	// its own response.
 	return startedJob(id, req.ConversationID, cloud), nil
+}
+
+// reserveJobSlot checks the live store and reserves a local slot and the
+// cross-process conversation lock under the caller's shared admission lock.
+func (m *Manager) reserveJobSlot(req StartRequest, wsKey, wsMode string) (string, error) {
+	live, err := m.scanLiveJobs(req.ConversationID, req.Cwd, wsKey, wsMode)
+	if err != nil {
+		return "", err
+	}
+	if live.ConversationBusy {
+		return "", refusedStart("conversation_busy", "wait_for_conversation", true, fmt.Errorf("another agy job is already running on conversation %s; wait for it to finish or start a fresh run instead", req.ConversationID))
+	}
+	if live.WorkspaceBusy {
+		return "", refusedStart("workspace_busy", "wait_for_workspace", true, fmt.Errorf("another agy job (%s) is already running in workspace %s; wait for it to finish, use a separate worktree, or pass workspace_lock \"shared\" for concurrent read-only runs", live.BlockingJobID, req.Cwd))
+	}
+	if live.Count >= m.gate.cap() {
+		return "", refusedStart("capacity_exceeded", "wait_for_capacity", true, fmt.Errorf("agy-mcp is at its shared concurrency cap of %d running job(s); retry once one finishes", m.gate.cap()))
+	}
+
+	key := keyFor(req)
+	outcome, err := m.admit(key)
+	if err != nil {
+		// The cross-process lock could not be established (e.g. the locks dir is
+		// unwritable). Fail closed: starting without it could let a sibling process
+		// run a conflicting same-conversation job.
+		return "", fmt.Errorf("acquire cross-process lock for this conversation: %w", err)
+	}
+	switch outcome {
+	case acquireOK:
+		return key, nil
+	case acquireKeyBusy:
+		return "", refusedStart("conversation_busy", "wait_for_conversation", true, fmt.Errorf("another agy job is already running on conversation %s; wait for it to finish or start a fresh run instead", req.ConversationID))
+	case acquireAtCap:
+		return "", refusedStart("capacity_exceeded", "wait_for_capacity", true, fmt.Errorf("agy-mcp is at its shared concurrency cap of %d running job(s); retry once one finishes", m.gate.cap()))
+	default:
+		// Fail closed: a future acquireOutcome must never fall through and start a
+		// job without a reserved slot or key.
+		return "", fmt.Errorf("internal admission error: unknown acquire outcome %d", outcome)
+	}
 }
 
 // startSupervisor starts the detached child with a private admission pipe on
@@ -1360,6 +1378,7 @@ const (
 	sandboxFlag                    = "--sandbox"
 	addDirFlag                     = "--add-dir"
 	conversationFlag               = "--conversation"
+	projectFlag                    = "--project"
 	jsonSchemaFlag                 = "--json-schema"
 	promptFlag                     = "-p"
 	outputFormatFlag               = "--output-format"
@@ -1397,7 +1416,20 @@ func workspaceDirs(req StartRequest) []string {
 	return append(dirs, req.Dirs...)
 }
 
+func validProjectFlagValue(id string) bool {
+	if id == "" || strings.HasPrefix(id, "-") || !utf8.ValidString(id) {
+		return false
+	}
+	return strings.IndexFunc(id, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) < 0
+}
+
 func buildAgyArgs(req StartRequest) []string {
+	return buildAgyArgsWithProject(req, "")
+}
+
+func buildAgyArgsWithProject(req StartRequest, resolvedProjectID string) []string {
 	args := []string{
 		dangerouslySkipPermissionsFlag,
 		printTimeoutFlag, req.Timeout.String(),
@@ -1438,6 +1470,10 @@ func buildAgyArgs(req StartRequest) []string {
 	}
 	if req.ConversationID != "" {
 		args = append(args, conversationFlag, req.ConversationID)
+	} else if validProjectFlagValue(resolvedProjectID) {
+		// Pass --project only for new cloud-scoped conversations; resumed or
+		// continued sessions keep --conversation without --project.
+		args = append(args, projectFlag, resolvedProjectID)
 	}
 	if req.JSONSchema != "" {
 		args = append(args, jsonSchemaFlag, req.JSONSchema)

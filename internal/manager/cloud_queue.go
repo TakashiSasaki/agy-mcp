@@ -350,7 +350,7 @@ func (m *Manager) stageCloudJob(ctx context.Context, j *cloudJob, cli, daemon ma
 		title = j.receipt.Title
 	}
 	res, err := m.persistAdoption(ctx, m.conversationsDBPath,
-		AdoptConversationInput{ConversationID: id, Project: j.meta.Cloud.ProjectID, Title: title})
+		AdoptConversationInput{ConversationID: id, Project: j.meta.Cloud.ProjectID, Title: title}, nil)
 	if errors.Is(err, errConversationActive) {
 		return false, nil
 	}

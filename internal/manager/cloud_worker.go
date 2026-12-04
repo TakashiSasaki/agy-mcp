@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -13,7 +14,11 @@ import (
 	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
 )
 
-const cloudPollInterval = 2 * time.Second
+const (
+	cloudPollInterval        = 2 * time.Second
+	cloudDriftCheckCooldown  = 30 * time.Second
+	cloudDriftRepairCooldown = 60 * time.Second
+)
 
 // RunCloudSyncWorker reconciles the shared job store independently of MCP
 // connections. The profile lease allows one worker even if another job store
@@ -133,6 +138,21 @@ func (m *Manager) reconcileCloudJobs(ctx context.Context, jobs []cloudJob, expli
 		return nil, fmt.Errorf("read Remote Control summary snapshots: %w", snapshotErr)
 	}
 
+	// Pick the newest staged job per conversation so drift repair uses the latest
+	// revision/title rather than whichever job ID appears first in directory order.
+	newestStaged := make(map[string]string)
+	for i := range jobs {
+		job := &jobs[i]
+		if !job.staged() {
+			continue
+		}
+		cid := job.receipt.ConversationID
+		prevID, exists := newestStaged[cid]
+		if !exists || stagedJobNewer(job, findCloudJobByID(jobs, prevID)) {
+			newestStaged[cid] = job.meta.ID
+		}
+	}
+
 	batch := make([]cloudJob, 0, len(jobs))
 	for i := range jobs {
 		job := &jobs[i]
@@ -150,11 +170,16 @@ func (m *Manager) reconcileCloudJobs(ctx context.Context, jobs []cloudJob, expli
 				continue
 			}
 		}
-		if snapshotErr == nil && cloudSnapshotsMatch(job.receipt.ConversationID, job.target(), cli, daemon) {
+		id, target := job.receipt.ConversationID, job.target()
+		if snapshotErr == nil && cloudSnapshotsMatch(id, target, cli, daemon) {
 			if err := m.confirmCloudJob(job); err != nil {
 				return nil, err
 			}
 			continue
+		}
+		if snapshotErr == nil && job.staged() && newestStaged[id] == job.meta.ID &&
+			!snapshotBlocksStagedBinding(cli[id], target, true) && !snapshotBlocksStagedBinding(daemon[id], target, true) {
+			m.verifyAndRepairStagedDrift(ctx, job, explicit)
 		}
 		if job.receipt.State != jobstore.CloudPending || job.receipt.Reason != cloudManualRefresh {
 			if err := job.write(jobstore.CloudPending, cloudManualRefresh, m.now()); err != nil {
@@ -163,7 +188,41 @@ func (m *Manager) reconcileCloudJobs(ctx context.Context, jobs []cloudJob, expli
 		}
 		batch = append(batch, *job)
 	}
+	m.pruneExpiredDriftCooldown()
 	return batch, nil
+}
+
+func findCloudJobByID(jobs []cloudJob, id string) *cloudJob {
+	for i := range jobs {
+		if jobs[i].meta.ID == id {
+			return &jobs[i]
+		}
+	}
+	return nil
+}
+
+func stagedJobNewer(a, b *cloudJob) bool {
+	if b == nil {
+		return true
+	}
+	if a.receipt.Revision.Steps != b.receipt.Revision.Steps {
+		return a.receipt.Revision.Steps > b.receipt.Revision.Steps
+	}
+	if !a.meta.StartedAt.Equal(b.meta.StartedAt) {
+		return a.meta.StartedAt.After(b.meta.StartedAt)
+	}
+	return a.meta.ID > b.meta.ID
+}
+
+func (m *Manager) pruneExpiredDriftCooldown() {
+	now := m.now()
+	m.cloudDriftMu.Lock()
+	for cid, until := range m.cloudDriftCooldown {
+		if !now.Before(until) {
+			delete(m.cloudDriftCooldown, cid)
+		}
+	}
+	m.cloudDriftMu.Unlock()
 }
 
 func summaryReadError(err error) error {
@@ -173,15 +232,130 @@ func summaryReadError(err error) error {
 	return err
 }
 
+// verifyAndRepairStagedDrift performs a rate-limited, read-only check of
+// conversation_summaries.db for an already-staged idle job and narrowly repairs
+// clear summary reverts (project_id='default-cli-project'/empty or empty title)
+// for the same persisted revision. Repair leaves annotation files and receipts
+// intact and does not restart the daemon.
+func (m *Manager) verifyAndRepairStagedDrift(ctx context.Context, job *cloudJob, explicit bool) {
+	cid := job.receipt.ConversationID
+	if !adoptionConversationID.MatchString(cid) || m.conversationsDBPath == "" {
+		return
+	}
+	now := m.now()
+	m.cloudDriftMu.Lock()
+	if !explicit {
+		if until, ok := m.cloudDriftCooldown[cid]; ok && now.Before(until) {
+			m.cloudDriftMu.Unlock()
+			return
+		}
+	}
+	if m.cloudDriftCooldown == nil {
+		m.cloudDriftCooldown = make(map[string]time.Time)
+	}
+	m.cloudDriftCooldown[cid] = now.Add(cloudDriftCheckCooldown)
+	m.cloudDriftMu.Unlock()
+
+	live, err := m.conversationLive(cid)
+	if err != nil || live {
+		return
+	}
+	currentProject, currentTitle, active, ok := m.readSummaryBinding(ctx, cid)
+	if !ok || active {
+		return
+	}
+
+	targetProject := job.meta.Cloud.ProjectID
+	targetTitle := job.receipt.Title
+	// Never overwrite a conversation the user intentionally moved to another project.
+	if !repairableProjectBinding(currentProject, targetProject) {
+		return
+	}
+	needsProjectRepair := (currentProject == defaultCLIProjectID || currentProject == "") &&
+		targetProject != "" && targetProject != defaultCLIProjectID
+	needsTitleRepair := currentTitle == "" && targetTitle != ""
+	if !needsProjectRepair && !needsTitleRepair {
+		return
+	}
+
+	m.cloudDriftMu.Lock()
+	m.cloudDriftCooldown[cid] = m.now().Add(cloudDriftRepairCooldown)
+	m.cloudDriftMu.Unlock()
+
+	var repairTitle string
+	if needsTitleRepair {
+		repairTitle = targetTitle
+	}
+	repairCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	expected := stagedAdoptionGuard{
+		summary:  adoptionBinding{project: currentProject, title: currentTitle},
+		revision: job.receipt.Revision,
+	}
+	if _, err := m.persistAdoption(repairCtx, m.conversationsDBPath, AdoptConversationInput{
+		ConversationID: cid,
+		Project:        targetProject,
+		Title:          repairTitle,
+	}, &expected); err != nil {
+		if !errors.Is(err, errConversationActive) && !errors.Is(err, errAdoptionBindingChanged) {
+			log.Printf("cloud sync staged drift repair skipped for conversation %s: %v", cid, err)
+		}
+		return
+	}
+	log.Printf("cloud sync repaired staged summary drift for conversation %s (project=%s)", cid, targetProject)
+}
+
+func (m *Manager) readSummaryBinding(ctx context.Context, cid string) (projectID, title string, active, ok bool) {
+	if err := checkAdoptionDB(m.conversationsDBPath); err != nil {
+		return "", "", false, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	db, err := sql.Open("sqlite", conversationDBURI(m.conversationsDBPath, "ro")+"&_pragma=busy_timeout%2850%29")
+	if err != nil {
+		return "", "", false, false
+	}
+	defer func() { _ = db.Close() }()
+	err = db.QueryRowContext(readCtx, `SELECT COALESCE(project_id, ''), COALESCE(title, ''),
+		COALESCE(not_fully_idle != 0 OR status IN ('CASCADE_RUN_STATUS_RUNNING', 'RUNNING'), 0)
+		FROM conversation_summaries WHERE conversation_id = ?`, cid).Scan(&projectID, &title, &active)
+	if err != nil {
+		return "", "", false, false
+	}
+	return projectID, title, active, true
+}
+
 func cloudSnapshotsMatch(id string, target daemonConversation, cli, daemon map[string]daemonConversation) bool {
 	cached, exists := cli[id]
 	return cloudMatches(daemon[id], target) && (!exists || cloudMatches(cached, target))
+}
+
+// A snapshot can carry an edit without additional steps. Periodic repair is
+// limited to its staged revision. Explicit refresh can use a newer snapshot
+// with a compatible binding. Old snapshots are normal sync lag.
+func snapshotBlocksStagedBinding(snapshot, target daemonConversation, requireSameRevision bool) bool {
+	current, staged := snapshot.revision, target.revision
+	if current.steps < staged.steps ||
+		(current.steps == staged.steps && !current.modified.IsZero() && current.modified.Before(staged.modified)) {
+		return false
+	}
+	if requireSameRevision && (current.steps > staged.steps || current.modified.After(staged.modified)) {
+		return true
+	}
+	return !repairableProjectBinding(snapshot.project, target.project) ||
+		snapshot.title != "" && snapshot.title != target.title
 }
 
 func (m *Manager) confirmCloudJob(job *cloudJob) error {
 	if err := job.write(jobstore.CloudConfirmed, "", m.now()); err != nil {
 		return err
 	}
+	m.cloudDriftMu.Lock()
+	delete(m.cloudDriftCooldown, job.receipt.ConversationID)
+	m.cloudDriftMu.Unlock()
 	log.Printf("cloud sync confirmed job %s conversation %s steps=%d", job.meta.ID,
 		job.receipt.ConversationID, job.receipt.Revision.Steps)
 	return nil
@@ -216,6 +390,12 @@ func (m *Manager) cloudRefreshTargets(ctx context.Context, batch []cloudJob) (ma
 		if err := m.checkCloudProjectMove(local, target.project); err != nil {
 			return nil, err
 		}
+		// When the local title is missing, its newer timestamp cannot
+		// establish freshness for a title still supplied by the receipt.
+		if local.title == "" &&
+			(snapshotBlocksStagedBinding(cli[id], target, false) || snapshotBlocksStagedBinding(daemon[id], target, false)) {
+			return nil, fmt.Errorf("cannot refresh conversation %s: Remote Control snapshots disagree with latest local metadata", id)
+		}
 		if local.title != "" && (local.revision.Steps > pinned.Steps || local.revision.Modified.After(pinned.Modified)) {
 			target.title = local.title
 		}
@@ -231,7 +411,7 @@ func (m *Manager) prepareCloudBatch(ctx context.Context, targets map[string]daem
 	}
 	for id, target := range targets {
 		if _, err := m.persistAdoption(ctx, m.conversationsDBPath,
-			AdoptConversationInput{ConversationID: id, Project: target.project, Title: target.title}); err != nil {
+			AdoptConversationInput{ConversationID: id, Project: target.project, Title: target.title}, nil); err != nil {
 			return err
 		}
 	}

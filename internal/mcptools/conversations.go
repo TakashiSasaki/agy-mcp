@@ -137,7 +137,7 @@ func registerConversations(s *toolServer, mgr *manager.Manager) {
 		Name:        toolAgyRestartSyncDaemon,
 		Title:       "Refresh Antigravity Remote Control",
 		Annotations: annRestartDaemon,
-		Description: "Perform an idle-checked graceful restart of antigravity-cli-daemon.service to refresh pending MCP job revisions or reload an updated agy binary (when agy_info reports runtime.daemon_executable_state: replaced). Skips safely without interrupting work if any conversation is active or during the restart cooldown; inspect daemon_restarted and active_sessions_count to see if it ran or skipped. Use agy_adopt_conversation to register a conversation outside the job queue. Use agy_get_conversation or agy_list_conversations to inspect conversation states.",
+		Description: "Perform an idle-checked graceful restart of antigravity-cli-daemon.service to refresh pending MCP job revisions or reload an updated agy binary (when agy_info reports runtime.daemon_executable_state: replaced). Skips safely without interrupting work if any conversation is active or during the restart cooldown; inspect daemon_restarted and active_sessions_count to see if it ran or skipped. Returns an error before restarting if a local title is empty and a current snapshot conflicts with the staged binding. Use agy_adopt_conversation to register a conversation outside the job queue. Use agy_get_conversation or agy_list_conversations to inspect conversation states.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in restartSyncDaemonInput) (*mcp.CallToolResult, manager.DaemonRestartResult, error) {
 		res, err := mgr.RestartSyncDaemon(ctx, in.Force)
 		if err != nil {

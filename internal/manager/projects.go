@@ -23,14 +23,16 @@ type ProjectWorktree struct {
 	IsClean  bool   `json:"is_clean" jsonschema:"true if Git reports no tracked changes; untracked files are ignored"`
 }
 
+const defaultCLIProjectID = "default-cli-project"
+
 // ProjectInfo provides structured metadata for a repository/project.
 type ProjectInfo struct {
-	ID                string            `json:"id" jsonschema:"project identifier; a multi-root project has one entry per root with the same identifier"`
-	Name              string            `json:"name" jsonschema:"human-readable project name"`
-	Root              string            `json:"root" jsonschema:"root directory of the project container or repository"`
-	RepositoryURL     string            `json:"repository_url,omitempty" jsonschema:"git remote fetch URL if configured"`
-	DefaultBranch     string            `json:"default_branch,omitempty" jsonschema:"default or main branch name"`
-	Worktrees         []ProjectWorktree `json:"worktrees" jsonschema:"list of active linked worktrees and working branches"`
+	ID                 string            `json:"id" jsonschema:"project identifier; a multi-root project has one entry per root with the same identifier"`
+	Name               string            `json:"name" jsonschema:"human-readable project name"`
+	Root               string            `json:"root" jsonschema:"root directory of the project container or repository"`
+	RepositoryURL      string            `json:"repository_url,omitempty" jsonschema:"git remote fetch URL if configured"`
+	DefaultBranch      string            `json:"default_branch,omitempty" jsonschema:"default or main branch name"`
+	Worktrees          []ProjectWorktree `json:"worktrees" jsonschema:"list of active linked worktrees and working branches"`
 	IsCloudSynced      bool              `json:"is_cloud_synced" jsonschema:"true if this project is registered and synchronized with Antigravity cloud / AgiHub"`
 	SyncScope          string            `json:"sync_scope" jsonschema:"synchronization scope: 'cloud' (registered cloud project), 'local_only' (isWorkspaceOnly set to true), 'cli_default' (default CLI scope), or 'unregistered' (directory under /data not registered in Antigravity)"`
 	ConversationCount  int               `json:"conversation_count" jsonschema:"total number of conversation sessions recorded for this project in conversation_summaries.db"`
@@ -161,6 +163,12 @@ func compareProjectActivity(a, b ProjectInfo) int {
 		return cmp
 	}
 	return strings.Compare(a.Name, b.Name)
+}
+
+// CompareProjectLastActiveDesc orders two RFC3339/RFC3339Nano timestamps
+// newest-first, treating empty timestamps as older than any valid timestamp.
+func CompareProjectLastActiveDesc(a, b string) int {
+	return compareProjectLastActiveDesc(a, b)
 }
 
 func compareProjectLastActiveDesc(a, b string) int {
@@ -302,7 +310,7 @@ func discoverRegisteredProjects(dir string) (projects map[projectKey]*ProjectInf
 			syncScope := "cloud"
 			isCloudSynced := true
 			switch {
-			case id == "default-cli-project":
+			case id == defaultCLIProjectID:
 				syncScope = "cli_default"
 				isCloudSynced = false
 			case id == "outside-of-project":
@@ -596,10 +604,13 @@ func (m *Manager) ResolveWorkspace(projectQuery, branchQuery string) (ResolveWor
 	}
 
 	if len(matched) > 1 {
+		if chosen, ok := chooseSingleRootMatch(matched); ok {
+			return resolveProjectWorktree(chosen, branchQuery), nil
+		}
 		var candNames []string
 		for i := range matched {
 			p := &matched[i]
-			candNames = append(candNames, fmt.Sprintf("%s (%s)", p.Name, p.Root))
+			candNames = append(candNames, fmt.Sprintf("%s (%s, %s)", p.Name, p.Root, p.ID))
 		}
 		slices.Sort(candNames)
 		return ResolveWorkspaceResult{
@@ -611,6 +622,41 @@ func (m *Manager) ResolveWorkspace(projectQuery, branchQuery string) (ResolveWor
 	}
 
 	return resolveProjectWorktree(matched[0], branchQuery), nil
+}
+
+func canonicalProjectRoot(root string) string {
+	clean := filepath.Clean(root)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return resolved
+	}
+	return clean
+}
+
+// chooseSingleRootMatch resolves duplicate registrations that share one
+// canonical root directory deterministically using Preferred/activity order
+// with ID tie-breaking. Different roots remain ambiguous.
+func chooseSingleRootMatch(matched []ProjectInfo) (ProjectInfo, bool) {
+	if len(matched) == 0 {
+		return ProjectInfo{}, false
+	}
+	baseRoot := canonicalProjectRoot(matched[0].Root)
+	best := matched[0]
+	for i := 1; i < len(matched); i++ {
+		if canonicalProjectRoot(matched[i].Root) != baseRoot {
+			return ProjectInfo{}, false
+		}
+		cur := matched[i]
+		if cur.Preferred != best.Preferred {
+			if cur.Preferred {
+				best = cur
+			}
+			continue
+		}
+		if compareProjectActivity(cur, best) < 0 {
+			best = cur
+		}
+	}
+	return best, true
 }
 
 func resolveWorkspaceDirectory(path, branchQuery string) ResolveWorkspaceResult {

@@ -9,6 +9,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+const methodCallTool = "tools/call"
+
 // toolServer retains the definitions we register, including inferred schemas.
 // The catalog becomes immutable before the server is returned to a transport.
 type toolServer struct {
@@ -68,7 +70,7 @@ func startValidationErrors(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 		result, err := next(ctx, method, req)
 		call, ok := req.(*mcp.CallToolRequest)
-		if method != "tools/call" || !ok || call == nil || call.Params == nil || (call.Params.Name != toolAgyRun && call.Params.Name != toolAgyRunSync) {
+		if method != methodCallTool || !ok || call == nil || call.Params == nil || (call.Params.Name != toolAgyRun && call.Params.Name != toolAgyRunSync) {
 			return result, err
 		}
 		if response, ok := result.(*mcp.CallToolResult); ok && response != nil && response.IsError && response.StructuredContent == nil {

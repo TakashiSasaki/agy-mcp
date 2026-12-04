@@ -18,9 +18,10 @@ const (
 
 // CloudIntent is published with the job before the supervisor can run AGY.
 type CloudIntent struct {
-	ProjectID string        `json:"project_id"`
-	Title     string        `json:"title,omitempty"`
-	Baseline  CloudRevision `json:"baseline"`
+	ProjectID             string        `json:"project_id"`
+	Title                 string        `json:"title,omitempty"`
+	CwdOutsideProjectRoot bool          `json:"cwd_outside_project_root,omitempty"`
+	Baseline              CloudRevision `json:"baseline"`
 }
 
 type CloudRevision struct {

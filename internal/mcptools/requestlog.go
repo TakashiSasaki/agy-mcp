@@ -21,7 +21,10 @@ import (
 
 var requestLogSequence atomic.Uint64
 
-const verificationOutcomeUnknown = "unknown"
+const (
+	verificationOutcomeUnknown = "unknown"
+	unknownLogValue            = "unknown"
+)
 
 // Log only server-generated job IDs, never arbitrary client input rejected by
 // a handler. The store creates a nanosecond timestamp and 12 random hex bytes.
@@ -64,7 +67,7 @@ func requestLoggingMiddleware(logger *log.Logger) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (result mcp.Result, err error) {
 			switch method {
-			case "initialize", "server/discover", "tools/list", "tools/call":
+			case "initialize", "server/discover", "tools/list", methodCallTool:
 			default:
 				return next(ctx, method, req)
 			}
@@ -120,7 +123,7 @@ func isQuietSuppressed(entry requestLogEntry) bool {
 	if os.Getenv("MCP_LOG_QUIET") != "1" && os.Getenv("AGY_MCP_LOG_QUIET") != "1" {
 		return false
 	}
-	if entry.Method == "tools/call" {
+	if entry.Method == methodCallTool {
 		return false
 	}
 	if entry.Outcome != "" && entry.Outcome != "ok" {
@@ -148,7 +151,7 @@ func loggedToolName(name string) string {
 		toolAgyListConversations, toolAgyGetConversation, toolAgyAdoptConversation, toolAgyRestartSyncDaemon:
 		return name
 	default:
-		return "unknown"
+		return unknownLogValue
 	}
 }
 
@@ -322,7 +325,7 @@ func classifyToolError(result *mcp.CallToolResult) string {
 			return "service_unavailable"
 		}
 	}
-	return "unknown"
+	return unknownLogValue
 }
 
 // Canonicalize through JSON values so schema struct field ordering and decoded

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
 	"github.com/tphakala/agy-mcp/v2/internal/manager"
 )
 
@@ -1006,4 +1007,136 @@ func structMap(t *testing.T, sc any) map[string]any {
 		t.Fatalf("structured content is %T, want map[string]any: %v", sc, sc)
 	}
 	return m
+}
+
+func TestStatusOutputLocalBinding(t *testing.T) {
+	t.Parallel()
+	yes, no := true, false
+
+	matched := toStatusOutput(manager.Status{
+		State:                manager.StateDone,
+		CloudProjectID:       "proj-1",
+		LocalProjectID:       "proj-1",
+		LocalBindingVerified: &yes,
+		CloudSyncState:       "pending",
+	})
+	b, err := json.Marshal(matched)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"cloud_project_id":"proj-1"`, `"local_project_id":"proj-1"`, `"local_binding_verified":true`, `"cloud_sync_state":"pending"`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("matched wire output missing %s: %s", want, b)
+		}
+	}
+
+	mismatched := toStatusOutput(manager.Status{
+		State:                manager.StateDone,
+		CloudProjectID:       "proj-1",
+		LocalProjectID:       "default-cli-project",
+		LocalBindingVerified: &no,
+		CloudSyncState:       "pending",
+	})
+	b, err = json.Marshal(mismatched)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"local_project_id":"default-cli-project"`, `"local_binding_verified":false`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("mismatched wire output missing %s: %s", want, b)
+		}
+	}
+
+	unreadable := toStatusOutput(manager.Status{
+		State:          manager.StateDone,
+		CloudProjectID: "proj-1",
+		CloudSyncState: "pending",
+	})
+	b, err = json.Marshal(unreadable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{`"local_project_id"`, `"local_binding_verified"`} {
+		if strings.Contains(string(b), bad) {
+			t.Errorf("unreadable wire output must omit %s: %s", bad, b)
+		}
+	}
+}
+
+func TestCwdOutsideProjectRootWireAndInfoSchema(t *testing.T) {
+	t.Parallel()
+
+	warned := toStatusOutput(manager.Status{
+		State:                 manager.StateDone,
+		CloudProjectID:        "proj-1",
+		CloudSyncState:        "pending",
+		CwdOutsideProjectRoot: true,
+		CwdWarning:            `requested cwd is outside the registered root(s) for cloud project "proj-1"; allowed for cross-directory staging, verify project/cwd pairing`,
+	})
+	b, err := json.Marshal(warned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"cwd_outside_project_root":true`, `"cwd_warning":`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("warned status missing %s: %s", want, b)
+		}
+	}
+
+	clean := toStatusOutput(manager.Status{
+		State:          manager.StateDone,
+		CloudProjectID: "proj-1",
+		CloudSyncState: "pending",
+	})
+	b, err = json.Marshal(clean)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{`"cwd_outside_project_root"`, `"cwd_warning"`} {
+		if strings.Contains(string(b), bad) {
+			t.Errorf("clean status must omit %s: %s", bad, b)
+		}
+	}
+
+	tools := listRegisteredTools(t)
+	var infoOutSchema []byte
+	for _, tool := range tools {
+		if tool.Name == toolAgyInfo {
+			infoOutSchema, err = json.Marshal(tool.OutputSchema)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	schemaText := string(infoOutSchema)
+	if !strings.Contains(schemaText, "explicit cwd") || strings.Contains(schemaText, "used when cwd is omitted") {
+		t.Fatalf("agy_info default_cwd schema description is misleading: %s", schemaText)
+	}
+}
+
+func TestStatusOutputExecutionTelemetryObservedVsUnobserved(t *testing.T) {
+	t.Parallel()
+
+	unobserved := toStatusOutput(manager.Status{State: manager.StateDone})
+	b, err := json.Marshal(unobserved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"execution_telemetry"`) {
+		t.Fatalf("unobserved telemetry must be omitted: %s", b)
+	}
+
+	observedZero := toStatusOutput(manager.Status{
+		State:              manager.StateDone,
+		ExecutionTelemetry: &jobstore.ExecutionTelemetry{AgentResponseSegments: 1, BackgroundWaitObserved: true},
+	})
+	b, err = json.Marshal(observedZero)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"execution_telemetry"`, `"command_exit_observed":0`, `"nonzero_command_exits":0`, `"agent_response_segments":1`, `"background_wait_observed":true`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("observed telemetry missing %s: %s", want, b)
+		}
+	}
 }

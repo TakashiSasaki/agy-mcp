@@ -2,6 +2,7 @@ package manager
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -145,11 +146,15 @@ type Status struct {
 	// that its sign-in expired (issue #214). It never changes State,
 	// FailureReason or Error; the tool layer turns it into recovery advice. Set
 	// only alongside StateFailed and ReasonAgyError.
-	SignInRequired  bool
-	ConversationID  string
-	CloudProjectID  string
-	CloudSyncState  string
-	CloudSyncReason string
+	SignInRequired        bool
+	ConversationID        string
+	CloudProjectID        string
+	LocalProjectID        string
+	LocalBindingVerified  *bool
+	CloudSyncState        string
+	CloudSyncReason       string
+	CwdOutsideProjectRoot bool
+	CwdWarning            string
 	// Model is the legacy model id agy-mcp resolved for this run and persisted to
 	// meta: the request's model, or AGY_MCP_DEFAULT_MODEL when none was given,
 	// reduced to the id column (see modelID). Empty when neither was set, meaning
@@ -175,6 +180,7 @@ type Status struct {
 	// EffectiveModelSource names the provenance of EffectiveModel
 	// (ModelSourceUnknown when EffectiveModel is nil).
 	EffectiveModelSource string
+	ExecutionTelemetry   *jobstore.ExecutionTelemetry
 	// Partial marks a Result this build cannot vouch for as the complete final
 	// answer. It follows from where the text came from, not from State:
 	//
@@ -230,8 +236,38 @@ type Status struct {
 	ToolName string
 }
 
-// Status derives a job's status from the on-disk store.
+// Status derives a job's status from the on-disk store without querying
+// conversation_summaries.db so hot polling and list paths never stall on SQLite.
 func (m *Manager) Status(id string) (Status, error) {
+	return m.deriveStatus(id)
+}
+
+// ObserveLocalBindingForResponse enriches a status snapshot with the current
+// local project binding from conversation_summaries.db at user-facing MCP
+// response boundaries. It uses a short bounded read and leaves
+// LocalProjectID/LocalBindingVerified unset (unknown) on any error or lock.
+func (m *Manager) ObserveLocalBindingForResponse(ctx context.Context, st *Status) {
+	if st == nil || st.CloudProjectID == "" || st.ConversationID == "" || m.conversationsDBPath == "" {
+		return
+	}
+	if !adoptionConversationID.MatchString(st.ConversationID) {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	projectID, _, _, ok := m.readSummaryBinding(readCtx, st.ConversationID)
+	if !ok {
+		return
+	}
+	st.LocalProjectID = projectID
+	verified := projectID == st.CloudProjectID
+	st.LocalBindingVerified = &verified
+}
+
+func (m *Manager) deriveStatus(id string) (Status, error) {
 	meta, err := m.store.Load(id)
 	if err != nil {
 		return Status{}, err
@@ -260,6 +296,10 @@ func (m *Manager) Status(id string) (Status, error) {
 	if meta.Cloud != nil {
 		st.CloudProjectID = meta.Cloud.ProjectID
 		st.CloudSyncState = jobstore.CloudPending
+		if meta.Cloud.CwdOutsideProjectRoot {
+			st.CwdOutsideProjectRoot = true
+			st.CwdWarning = cwdOutsideProjectRootWarning(meta.Cloud.ProjectID)
+		}
 		receipt, err := jobstore.ReadCloudSync(dir)
 		if err == nil {
 			st.CloudSyncState, st.CloudSyncReason = receipt.State, receipt.Reason
@@ -294,6 +334,13 @@ func (m *Manager) Status(id string) (Status, error) {
 		st.ToolName = prog.ToolName
 		st.ProgressUpdatedAt = prog.UpdatedAt
 		st.StepIndex = prog.StepIndex
+		if prog.Telemetry != nil {
+			t := *prog.Telemetry
+			st.ExecutionTelemetry = &t
+		}
+	}
+	if st.ExecutionTelemetry != nil && readStderrNotices(dir).backgroundWaitObserved {
+		st.ExecutionTelemetry.BackgroundWaitObserved = true
 	}
 	reconcileProgressFromEvents(dir, hasProgress, &st)
 
@@ -391,53 +438,57 @@ func reconcileProgressFromEvents(dir string, hasProgress bool, st *Status) {
 		if json.Unmarshal(rec.Event, &ev) != nil || ev.Kind == "" {
 			continue
 		}
-		if st.ConversationID == "" {
-			if cid := ev.ConversationIDOf(); cid != "" {
-				st.ConversationID = cid
+		haveStep = applyJournalProgress(st, ev, rec.ObservedAt, haveStep)
+	}
+}
+
+func applyJournalProgress(st *Status, ev streamjson.Event, observedAt time.Time, haveStep bool) bool {
+	if st.ConversationID == "" {
+		st.ConversationID = ev.ConversationIDOf()
+	}
+	newerObservation := !observedAt.IsZero() && observedAt.After(st.ProgressUpdatedAt)
+	switch ev.Kind {
+	case streamjson.EventInit:
+		if ev.Init != nil && ev.Init.Model != "" && st.SelectedModel == "" {
+			st.SelectedModel = ev.Init.Model
+			st.SelectedModelSource = ModelSourceCLIInit
+		}
+	case streamjson.EventStepUpdate:
+		su := ev.StepUpdate
+		if su == nil {
+			return haveStep
+		}
+		if em := su.EffectiveModelOf(); em != "" && st.EffectiveModel == nil {
+			st.EffectiveModel = new(em)
+			st.EffectiveModelSource = ModelSourceCLIStep
+		}
+		// Advance progress whenever this step is strictly ahead of what
+		// progress.json recorded, or is a newer heartbeat on the same step.
+		newerStep := !haveStep || su.StepIndex > st.StepIndex
+		newerBeat := su.StepIndex == st.StepIndex && newerObservation
+		if newerStep || newerBeat {
+			st.StepIndex = su.StepIndex
+			st.StepType = su.StepType
+			if tn := su.ToolNameOf(); tn != "" {
+				st.ToolName = tn
+			}
+			if newerObservation {
+				st.ProgressUpdatedAt = observedAt.UTC()
+			}
+			haveStep = true
+		}
+	case streamjson.EventResult:
+		if ev.Result != nil {
+			if em := ev.Result.EffectiveModelOf(); em != "" {
+				st.EffectiveModel = new(em)
+				st.EffectiveModelSource = ModelSourceCLIResult
 			}
 		}
-		switch ev.Kind {
-		case streamjson.EventInit:
-			if ev.Init != nil && ev.Init.Model != "" && st.SelectedModel == "" {
-				st.SelectedModel = ev.Init.Model
-				st.SelectedModelSource = ModelSourceCLIInit
-			}
-		case streamjson.EventStepUpdate:
-			su := ev.StepUpdate
-			if su == nil {
-				continue
-			}
-			if em := su.EffectiveModelOf(); em != "" && st.EffectiveModel == nil {
-				st.EffectiveModel = new(em)
-				st.EffectiveModelSource = ModelSourceCLIStep
-			}
-			// Advance progress whenever this step is strictly ahead of what
-			// progress.json recorded, or is a newer heartbeat on the same step.
-			newerStep := !haveStep || su.StepIndex > st.StepIndex
-			newerBeat := su.StepIndex == st.StepIndex && !rec.ObservedAt.IsZero() && rec.ObservedAt.After(st.ProgressUpdatedAt)
-			if newerStep || newerBeat {
-				st.StepIndex = su.StepIndex
-				st.StepType = su.StepType
-				if tn := su.ToolNameOf(); tn != "" {
-					st.ToolName = tn
-				}
-				if !rec.ObservedAt.IsZero() && rec.ObservedAt.After(st.ProgressUpdatedAt) {
-					st.ProgressUpdatedAt = rec.ObservedAt.UTC()
-				}
-				haveStep = true
-			}
-		case streamjson.EventResult:
-			if ev.Result != nil {
-				if em := ev.Result.EffectiveModelOf(); em != "" {
-					st.EffectiveModel = new(em)
-					st.EffectiveModelSource = ModelSourceCLIResult
-				}
-			}
-			if !rec.ObservedAt.IsZero() && rec.ObservedAt.After(st.ProgressUpdatedAt) {
-				st.ProgressUpdatedAt = rec.ObservedAt.UTC()
-			}
+		if newerObservation {
+			st.ProgressUpdatedAt = observedAt.UTC()
 		}
 	}
+	return haveStep
 }
 
 // A collector may detach the job after Status loaded its metadata. The live
@@ -1396,9 +1447,10 @@ func readStderrCopy(dir string) (shown, raw string, err error) {
 // reduction). An unreadable stderr yields the zero value, which leaves the derived
 // state untouched rather than guessing a failure.
 type stderrNotices struct {
-	backgroundAborted bool // agy killed outstanding background shell tasks at exit (issue #173)
-	printTimeout      bool // agy's own --print-timeout expired with the turn in progress
-	signInRequired    bool // agy reported it needs a sign-in (issue #214)
+	backgroundAborted      bool // agy killed outstanding background shell tasks at exit (issue #173)
+	backgroundWaitObserved bool // agy logged waiting on background task(s) while idle
+	printTimeout           bool // agy's own --print-timeout expired with the turn in progress
+	signInRequired         bool // agy reported it needs a sign-in (issue #214)
 }
 
 func readStderrNotices(dir string) stderrNotices {
@@ -1408,10 +1460,20 @@ func readStderrNotices(dir string) stderrNotices {
 	}
 	tail := trimStderrTail(raw[max(0, len(raw)-errTailBytes):])
 	return stderrNotices{
-		backgroundAborted: matchesBackgroundAbort(raw),
-		printTimeout:      matchesPrintTimeout(tail),
-		signInRequired:    matchesSignInRequired(tail),
+		backgroundAborted:      matchesBackgroundAbort(raw),
+		backgroundWaitObserved: matchesBackgroundIdle(raw),
+		printTimeout:           matchesPrintTimeout(tail),
+		signInRequired:         matchesSignInRequired(tail),
 	}
+}
+
+func matchesBackgroundIdle(stderr string) bool {
+	for line := range strings.Lines(stderr) {
+		if lineHasAll(line, "idle", "background task") {
+			return true
+		}
+	}
+	return false
 }
 
 // markSignInRequired flags an agy_error run whose own output says agy needs a

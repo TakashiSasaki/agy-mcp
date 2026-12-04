@@ -246,3 +246,54 @@ func TestPersistWritesNoResultFileWhenNoneReached(t *testing.T) {
 		t.Fatalf("stderr = %q, want nothing for a clean partial run", errBuf.String())
 	}
 }
+
+func TestConsumeStreamRecordsSafeTelemetryWithoutSecrets(t *testing.T) {
+	dir := t.TempDir()
+	const secret = "SECRET_API_KEY_DO_NOT_PERSIST=sk-test-999"
+	const header = `Created At: 2026-12-03T03:51:39Z\nCompleted At: 2026-12-03T03:51:40Z\n`
+	stream := strings.Join([]string{
+		`{"event":"init","conversation_id":"conv-telemetry","init":{"model":"gemini-test"}}`,
+		`{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Checking "}}`,
+		`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"tests."}}`,
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","tool_name":"run_command","tool_info":{"name":"run_command","output":"` + header + `Command exited with code 0.\n\nCommand output:\n` + secret + `\nCommand exited with code 1."}}}`,
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","tool_name":"run_command","tool_info":{"name":"run_command","output":"` + header + `Command exited with code 0.\n\nNo output from the command."}}}`,
+		`{"event":"step_update","step_update":{"step_index":3,"state":"DONE","tool_info":{"name":"run_command","output":"` + header + `Command exited with code 2.\n\nCommand output:\nCommand exited with code 0."}}}`,
+		`{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"Done."}}`,
+		`{"event":"step_update","step_update":{"step_index":5,"state":"DONE","tool_info":{"name":"run_command","output":{"native":7}},"usage":{"total_tokens":157}}}`,
+		`{"event":"result","result":{"conversation_id":"conv-telemetry","status":"SUCCESS","response":"Done."}}`,
+	}, "\n") + "\n"
+
+	var out, errBuf bytes.Buffer
+	oc := consumeStream(dir, strings.NewReader(stream), &out)
+	if oc.malformed != 0 || oc.result == nil || oc.result.JobUsage == nil || oc.result.JobUsage.TotalTokens != 157 {
+		t.Fatalf("structured tool output lost a step: malformed=%d, result=%+v", oc.malformed, oc.result)
+	}
+	oc.persist(dir, &errBuf)
+
+	prog, ok := jobstore.ReadProgressDir(dir)
+	if !ok || prog.Telemetry == nil {
+		t.Fatalf("expected observed telemetry in progress.json, got ok=%v prog=%+v", ok, prog)
+	}
+	if prog.Telemetry.CommandExitObserved != 2 || prog.Telemetry.NonzeroCommandExits != 1 || prog.Telemetry.AgentResponseSegments != 2 {
+		t.Fatalf("unexpected telemetry counters: %+v", prog.Telemetry)
+	}
+
+	rawEvents, err := os.ReadFile(filepath.Join(dir, jobstore.EventsFile))
+	if err != nil || !bytes.Contains(rawEvents, []byte(`"output":{"native":7}`)) {
+		t.Fatalf("structured tool output lost from raw evidence: %v", err)
+	}
+	rawProg, err := os.ReadFile(filepath.Join(dir, jobstore.ProgressFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawProg), secret) || strings.Contains(string(rawProg), "sk-test-999") {
+		t.Fatalf("progress.json leaked raw command output secret: %s", rawProg)
+	}
+	rawResult, err := os.ReadFile(filepath.Join(dir, jobstore.ResultFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawResult), secret) || strings.Contains(string(rawResult), "sk-test-999") {
+		t.Fatalf("result.json leaked raw command output secret: %s", rawResult)
+	}
+}

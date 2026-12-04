@@ -92,11 +92,7 @@ func (m *Manager) acquireCloudGate(budget time.Duration) (*os.File, time.Duratio
 		if remaining <= 0 {
 			return nil, elapsed, nil
 		}
-		sleep := backoff + rand.N(maxJitter)
-		if sleep > remaining {
-			sleep = remaining
-		}
-		time.Sleep(sleep)
+		time.Sleep(min(backoff+rand.N(maxJitter), remaining))
 		gate, err = m.tryCloudLock(cloudGateName)
 		if err != nil || gate != nil {
 			return gate, time.Since(start), err
@@ -165,7 +161,7 @@ func (m *Manager) verifyCloudWorker(agy string) error {
 	workerExe, err := os.Stat(fmt.Sprintf("/proc/%d/exe", w.PID))
 	if err != nil || !os.SameFile(exe, workerExe) {
 		state, _ := executableState()
-		if state == "replaced" || state == "missing" {
+		if state == executableStateReplaced || state == executableStateMissing {
 			return fmt.Errorf("sync worker and MCP server must run the same installed binary (this MCP server is running a %s executable; restart this transport or reconnect)", state)
 		}
 		return fmt.Errorf("sync worker and MCP server must run the same installed binary (sync worker PID %d differs from this server; restart agy-mcp-sync.service and all MCP transports together)", w.PID)
@@ -275,10 +271,57 @@ func (m *Manager) prepareJobLaunch(req StartRequest) (agy string, intent *jobsto
 	return agy, intent, func() { _ = gate.Close() }, nil
 }
 
+func cwdOutsideProjectRootWarning(projectID string) string {
+	return fmt.Sprintf("requested cwd is outside the registered root(s) for cloud project %q; allowed for cross-directory staging, verify project/cwd pairing", projectID)
+}
+
+func pathContainedInRoot(path, root string) bool {
+	if path == "" || root == "" {
+		return false
+	}
+	canonRoot := canonicalProjectRoot(root)
+	canonPath := canonicalProjectRoot(path)
+	rel, err := filepath.Rel(canonRoot, canonPath)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func (m *Manager) isCwdOutsideProjectRoots(cwd, projectID string) bool {
+	if cwd == "" || projectID == "" {
+		return false
+	}
+	dir := m.projectsDir
+	if dir == "" {
+		dir = defaultProjectsConfigDir()
+	}
+	projects, _, _ := discoverRegisteredProjects(dir)
+	var roots []string
+	for _, p := range projects {
+		if p.ID == projectID && p.Root != "" {
+			roots = append(roots, p.Root)
+		}
+	}
+	if len(roots) == 0 {
+		return false
+	}
+	for _, root := range roots {
+		if pathContainedInRoot(cwd, root) {
+			return false
+		}
+	}
+	return true
+}
+
 func startedJob(id, conversationID string, cloud *jobstore.CloudIntent) Job {
 	job := Job{ID: id, ConversationID: conversationID, State: StateRunning}
 	if cloud != nil {
 		job.CloudProjectID, job.CloudSyncState = cloud.ProjectID, jobstore.CloudPending
+		if cloud.CwdOutsideProjectRoot {
+			job.CwdOutsideProjectRoot = true
+			job.CwdWarning = cwdOutsideProjectRootWarning(cloud.ProjectID)
+		}
 	}
 	return job
 }
@@ -294,6 +337,10 @@ func (m *Manager) cloudAdmission(req StartRequest, agy string) (gate *os.File, i
 	project, err := m.resolveProjectTarget(req.Project, "")
 	if err != nil {
 		return nil, nil, refusedStart("cloud_project_invalid", "change_request", false, err)
+	}
+	if req.ConversationID == "" && !validProjectFlagValue(project.ID) {
+		return nil, nil, refusedStart("cloud_project_invalid", "change_request", false,
+			fmt.Errorf("registered cloud project ID cannot be passed to AGY for a new conversation"))
 	}
 	gate, waited, err := m.acquireCloudGate(cloudGateRetryBudget)
 	if err != nil {
@@ -318,7 +365,11 @@ func (m *Manager) cloudAdmission(req StartRequest, agy string) (gate *os.File, i
 		return nil, nil, refusedStart("cloud_sync_busy", "retry_same_request", true,
 			fmt.Errorf("maintenance recovery for Remote Control is pending"))
 	}
-	intent = &jobstore.CloudIntent{ProjectID: project.ID, Title: req.Title}
+	intent = &jobstore.CloudIntent{
+		ProjectID:             project.ID,
+		Title:                 req.Title,
+		CwdOutsideProjectRoot: m.isCwdOutsideProjectRoots(req.Cwd, project.ID),
+	}
 	if req.ConversationID != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()

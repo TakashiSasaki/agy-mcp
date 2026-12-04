@@ -59,6 +59,9 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 		defer journal.Close()
 	}
 	var prog jobstore.Progress
+	var telemetry jobstore.ExecutionTelemetry
+	seenAgentSteps := make(map[int]bool)
+	seenCommandSteps := make(map[int]bool)
 	stepUsages := make(map[int]streamjson.Usage)
 	for {
 		ev, raw, err := sr.NextRaw()
@@ -122,12 +125,8 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 				// repeats and agy does not emit one per step, so a step-indexed filter
 				// would keep one delta of the step and drop the rest, whichever way it
 				// dedups. TestConsumeStreamAccumulatesChunksWithinOneStep pins exactly that.
-				if su.StepType == streamjson.StepTypeAgentResponse && su.TextDelta != "" {
-					// A failed append costs partial-result fidelity, nothing more: the
-					// terminal result event is the authoritative response and is written
-					// separately. Losing the stream would be worse than losing this text.
-					_, _ = io.WriteString(out, su.TextDelta)
-				}
+				recordAgentResponse(su, out, &telemetry, seenAgentSteps)
+				recordCommandExit(su, &telemetry, seenCommandSteps)
 			}
 		case streamjson.EventResult:
 			if ev.Result != nil {
@@ -139,6 +138,8 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 			}
 		}
 		if changed {
+			t := telemetry
+			prog.Telemetry = &t
 			prog.UpdatedAt = now().UTC()
 			// Best effort for the same reason: progress is a hint the manager treats
 			// as absent when unreadable, never a correctness gate.
@@ -146,30 +147,64 @@ func consumeStreamObserved(jobDir string, r io.Reader, out io.Writer, now func()
 		}
 	}
 	if oc.result != nil {
-		if len(stepUsages) > 0 {
-			var ju streamjson.Usage
-			for _, u := range stepUsages {
-				ju.InputTokens += u.InputTokens
-				ju.OutputTokens += u.OutputTokens
-				ju.ThinkingTokens += u.ThinkingTokens
-				ju.CacheReadTokens += u.CacheReadTokens
-				ju.TotalTokens += u.TotalTokens
-			}
-			oc.result.JobUsage = &ju
-		} else if oc.result.Usage != nil && oc.result.NumTurns <= 1 {
-			oc.result.JobUsage = oc.result.Usage
-		}
-		if oc.result.NumTurns > 1 {
-			oc.result.UsageScope = streamjson.UsageScopeConversationCumulative
-		} else {
-			oc.result.UsageScope = streamjson.UsageScopeJob
-		}
+		finalizeResultUsage(oc.result, stepUsages)
 	}
 	oc.malformed = sr.Malformed()
 	if journal != nil {
 		journal.NoteMalformed(oc.malformed)
 	}
 	return oc
+}
+
+func finalizeResultUsage(result *streamjson.Result, stepUsages map[int]streamjson.Usage) {
+	if len(stepUsages) > 0 {
+		var usage streamjson.Usage
+		for _, step := range stepUsages {
+			usage.InputTokens += step.InputTokens
+			usage.OutputTokens += step.OutputTokens
+			usage.ThinkingTokens += step.ThinkingTokens
+			usage.CacheReadTokens += step.CacheReadTokens
+			usage.TotalTokens += step.TotalTokens
+		}
+		result.JobUsage = &usage
+	} else if result.Usage != nil && result.NumTurns <= 1 {
+		result.JobUsage = result.Usage
+	}
+	if result.NumTurns > 1 {
+		result.UsageScope = streamjson.UsageScopeConversationCumulative
+	} else {
+		result.UsageScope = streamjson.UsageScopeJob
+	}
+}
+
+func recordAgentResponse(step *streamjson.StepUpdate, out io.Writer, telemetry *jobstore.ExecutionTelemetry, seen map[int]bool) {
+	if step.StepType != streamjson.StepTypeAgentResponse || step.TextDelta == "" {
+		return
+	}
+	if !seen[step.StepIndex] {
+		seen[step.StepIndex] = true
+		telemetry.AgentResponseSegments++
+	}
+	// A failed append costs partial-result fidelity. The terminal result event
+	// carries the authoritative response and is written separately.
+	_, _ = io.WriteString(out, step.TextDelta)
+}
+
+func recordCommandExit(step *streamjson.StepUpdate, telemetry *jobstore.ExecutionTelemetry, seen map[int]bool) {
+	if step.ToolNameOf() != "run_command" || step.State != streamjson.StateDone || step.ToolInfo == nil || seen[step.StepIndex] {
+		return
+	}
+	var output string
+	if err := json.Unmarshal(step.ToolInfo.Output, &output); err != nil {
+		return
+	}
+	if code, ok := streamjson.ParseCommandExitCode(output); ok {
+		seen[step.StepIndex] = true
+		telemetry.CommandExitObserved++
+		if code != 0 {
+			telemetry.NonzeroCommandExits++
+		}
+	}
 }
 
 // persist writes the terminal result to the job directory and notes any skipped

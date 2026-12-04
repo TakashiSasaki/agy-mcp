@@ -123,7 +123,8 @@ func registerWaitAny(s *toolServer, mgr *manager.Manager) {
 			now := time.Now()
 			runningCount, cloudPendingCount := 0, 0
 			var sigParts []string
-			for _, sm := range summaries {
+			for i := range summaries {
+				sm := &summaries[i]
 				if sm.State == manager.StateRunning {
 					runningCount++
 				} else {
@@ -161,78 +162,84 @@ func registerWaitAny(s *toolServer, mgr *manager.Manager) {
 		}
 
 		include := in.IncludeResult == nil || *in.IncludeResult
-		out := waitAnyOutput{
-			Completed:     res.Completed,
-			ReadyJobIDs:   res.ReadyJobIDs,
-			PendingJobIDs: res.PendingJobIDs,
-			Jobs:          make([]waitAnyJobSummary, 0, len(res.Summaries)),
-			Quota:         quotaFor(mgr),
-		}
-		if out.ReadyJobIDs == nil {
-			out.ReadyJobIDs = []string{}
-		}
-		if out.PendingJobIDs == nil {
-			out.PendingJobIDs = []string{}
-		}
-
-		if res.Completed {
-			selectedID := res.Selected.JobID
-			if include && res.Selected.State != manager.StateRunning {
-				markCollected(mgr, selectedID)
-			}
-			stOut := toStatusOutput(res.Selected)
-			if !include {
-				stOut.Result, stOut.ResultIncluded = "", false
-				if stOut.ResultAvailable {
-					stOut.NextAction = nextActionGetResult
-				}
-			}
-			stOut.Quota = out.Quota
-			out.JobID = selectedID
-			out.CompletedJob = &statusResponse{JobID: selectedID, statusOutput: stOut}
-		}
-
-		runningCount, cloudPendingCount := 0, 0
-		for _, sm := range res.Summaries {
-			if !sm.Ready {
-				if sm.State == manager.StateRunning {
-					runningCount++
-				} else {
-					cloudPendingCount++
-				}
-			}
-			collected := sm.Collected
-			if res.Completed && include && sm.JobID == res.Selected.JobID && res.Selected.State != manager.StateRunning {
-				collected = true
-			}
-			out.Jobs = append(out.Jobs, waitAnyJobSummary{
-				JobID:             sm.JobID,
-				TaskLabel:         sm.TaskLabel,
-				State:             sm.State,
-				CloudSyncState:    sm.CloudSyncState,
-				CloudSyncReason:   sm.CloudSyncReason,
-				Elapsed:           sm.Elapsed.Round(time.Second).String(),
-				ProgressUpdatedAt: formatQuotaTime(sm.ProgressUpdatedAt),
-				StepIndex:         sm.StepIndex,
-				StepType:          sm.StepType,
-				ToolName:          sm.ToolName,
-				ResultAvailable:   sm.ResultAvailable,
-				Collected:         collected,
-				Ready:             sm.Ready,
-			})
-		}
-
-		if !res.Completed {
-			switch {
-			case runningCount > 0 && cloudPendingCount > 0:
-				out.Note = fmt.Sprintf("wait cap reached; %d job(s) are still running and %d job(s) finished execution with cloud confirmation still pending (which may require an explicit Remote Control refresh). Call agy_wait_any with the remaining job_ids, or agy_wait / agy_status per job. Do not re-send prompts.", runningCount, cloudPendingCount)
-			case cloudPendingCount > 0:
-				out.Note = fmt.Sprintf("wait cap reached; all %d watched job(s) finished execution, but cloud confirmation is still pending and may require an explicit Remote Control refresh. Call agy_wait_any with wait_for_cloud false or agy_status to inspect execution results without waiting for cloud sync.", cloudPendingCount)
-			default:
-				out.Note = fmt.Sprintf("wait cap reached; this is not a failure, %d watched job(s) are still running. Call agy_wait_any with these job_ids to block until the next finishes, or agy_status per job. Do not re-send prompts.", runningCount)
-			}
-		}
-
-		return nil, out, nil
+		return nil, waitAnyResponse(ctx, mgr, &res, include), nil
 	})
+}
+
+func waitAnyResponse(ctx context.Context, mgr *manager.Manager, res *manager.WaitAnyResult, include bool) waitAnyOutput {
+	out := waitAnyOutput{
+		Completed:     res.Completed,
+		ReadyJobIDs:   res.ReadyJobIDs,
+		PendingJobIDs: res.PendingJobIDs,
+		Jobs:          make([]waitAnyJobSummary, 0, len(res.Summaries)),
+		Quota:         quotaFor(mgr),
+	}
+	if out.ReadyJobIDs == nil {
+		out.ReadyJobIDs = []string{}
+	}
+	if out.PendingJobIDs == nil {
+		out.PendingJobIDs = []string{}
+	}
+
+	if res.Completed {
+		mgr.ObserveLocalBindingForResponse(ctx, &res.Selected)
+		selectedID := res.Selected.JobID
+		if include && res.Selected.State != manager.StateRunning {
+			markCollected(mgr, selectedID)
+		}
+		stOut := toStatusOutput(res.Selected)
+		if !include {
+			stOut.Result, stOut.ResultIncluded = "", false
+			if stOut.ResultAvailable {
+				stOut.NextAction = nextActionGetResult
+			}
+		}
+		stOut.Quota = out.Quota
+		out.JobID = selectedID
+		out.CompletedJob = &statusResponse{JobID: selectedID, statusOutput: stOut}
+	}
+
+	runningCount, cloudPendingCount := 0, 0
+	for i := range res.Summaries {
+		sm := &res.Summaries[i]
+		if !sm.Ready {
+			if sm.State == manager.StateRunning {
+				runningCount++
+			} else {
+				cloudPendingCount++
+			}
+		}
+		collected := sm.Collected
+		if res.Completed && include && sm.JobID == res.Selected.JobID && res.Selected.State != manager.StateRunning {
+			collected = true
+		}
+		out.Jobs = append(out.Jobs, waitAnyJobSummary{
+			JobID:             sm.JobID,
+			TaskLabel:         sm.TaskLabel,
+			State:             sm.State,
+			CloudSyncState:    sm.CloudSyncState,
+			CloudSyncReason:   sm.CloudSyncReason,
+			Elapsed:           sm.Elapsed.Round(time.Second).String(),
+			ProgressUpdatedAt: formatQuotaTime(sm.ProgressUpdatedAt),
+			StepIndex:         sm.StepIndex,
+			StepType:          sm.StepType,
+			ToolName:          sm.ToolName,
+			ResultAvailable:   sm.ResultAvailable,
+			Collected:         collected,
+			Ready:             sm.Ready,
+		})
+	}
+
+	if !res.Completed {
+		switch {
+		case runningCount > 0 && cloudPendingCount > 0:
+			out.Note = fmt.Sprintf("wait cap reached; %d job(s) are still running and %d job(s) finished execution with cloud confirmation still pending (which may require an explicit Remote Control refresh). Call agy_wait_any with the remaining job_ids, or agy_wait / agy_status per job. Do not re-send prompts.", runningCount, cloudPendingCount)
+		case cloudPendingCount > 0:
+			out.Note = fmt.Sprintf("wait cap reached; all %d watched job(s) finished execution, but cloud confirmation is still pending and may require an explicit Remote Control refresh. Call agy_wait_any with wait_for_cloud false or agy_status to inspect execution results without waiting for cloud sync.", cloudPendingCount)
+		default:
+			out.Note = fmt.Sprintf("wait cap reached; this is not a failure, %d watched job(s) are still running. Call agy_wait_any with these job_ids to block until the next finishes, or agy_status per job. Do not re-send prompts.", runningCount)
+		}
+	}
+
+	return out
 }

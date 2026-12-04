@@ -19,11 +19,13 @@ type selectProjectInput struct {
 }
 
 type projectChoice struct {
-	ID                string   `json:"id" jsonschema:"registered cloud project ID to pass as project to a run tool"`
-	Label             string   `json:"label" jsonschema:"display name for the user, with identifying details and activity when names are shared"`
-	Roots             []string `json:"roots" jsonschema:"registered root directories on the server for this project; use as workspace hints"`
-	ConversationCount int      `json:"conversation_count,omitempty" jsonschema:"total number of conversation sessions recorded for this project"`
-	LastActiveTime    string   `json:"last_active_time,omitempty" jsonschema:"RFC3339 timestamp of the most recent conversation turn or update in this project"`
+	ID                 string   `json:"id" jsonschema:"registered cloud project ID to pass as project to a run tool"`
+	Label              string   `json:"label" jsonschema:"display name for the user, with identifying details and activity when names are shared"`
+	Roots              []string `json:"roots" jsonschema:"registered root directories on the server for this project; use as workspace hints"`
+	ConversationCount  int      `json:"conversation_count,omitempty" jsonschema:"total number of conversation sessions recorded for this project"`
+	LastActiveTime     string   `json:"last_active_time,omitempty" jsonschema:"RFC3339 timestamp of the most recent conversation turn or update in this project"`
+	Preferred          bool     `json:"preferred,omitempty" jsonschema:"true when multiple project IDs share this root and this entry is the primary active registration"`
+	DuplicateRootCount int      `json:"duplicate_root_count,omitempty" jsonschema:"number of distinct project IDs sharing this root when greater than 1"`
 }
 
 type selectProjectOutput struct {
@@ -124,11 +126,8 @@ func cloudProjectChoices(projects []manager.ProjectInfo, query string) []project
 			}
 			return 1
 		}
-		if a.LastActiveTime != b.LastActiveTime {
-			if a.LastActiveTime > b.LastActiveTime {
-				return -1
-			}
-			return 1
+		if cmp := manager.CompareProjectLastActiveDesc(a.LastActiveTime, b.LastActiveTime); cmp != 0 {
+			return cmp
 		}
 		if a.Root != b.Root {
 			return strings.Compare(a.Root, b.Root)
@@ -146,11 +145,13 @@ func cloudProjectChoices(projects []manager.ProjectInfo, query string) []project
 			}
 		}
 		choices = append(choices, projectChoice{
-			ID:                project.ID,
-			Label:             label,
-			Roots:             roots[project.ID],
-			ConversationCount: project.ConversationCount,
-			LastActiveTime:    project.LastActiveTime,
+			ID:                 project.ID,
+			Label:              label,
+			Roots:              roots[project.ID],
+			ConversationCount:  project.ConversationCount,
+			LastActiveTime:     project.LastActiveTime,
+			Preferred:          project.Preferred,
+			DuplicateRootCount: project.DuplicateRootCount,
 		})
 	}
 	return choices

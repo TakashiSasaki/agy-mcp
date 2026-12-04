@@ -34,7 +34,7 @@ func querySystemdDaemon(ctx context.Context) (activeState string, pid int, execP
 }
 
 func parseSystemdDaemonShow(raw string) (activeState string, pid int, execPath string) {
-	for _, line := range strings.Split(raw, "\n") {
+	for line := range strings.Lines(raw) {
 		line = strings.TrimSpace(line)
 		key, val, ok := strings.Cut(line, "=")
 		if !ok {
@@ -55,12 +55,10 @@ func parseSystemdDaemonShow(raw string) (activeState string, pid int, execPath s
 }
 
 func parseSystemdExecStartPath(val string) string {
-	const prefix = "path="
-	idx := strings.Index(val, prefix)
-	if idx < 0 {
+	_, rest, found := strings.Cut(val, "path=")
+	if !found {
 		return ""
 	}
-	rest := val[idx+len(prefix):]
 	if end := strings.Index(rest, " ;"); end >= 0 {
 		rest = rest[:end]
 	} else if end := strings.Index(rest, "}"); end >= 0 {
@@ -104,13 +102,13 @@ func inspectDaemonExecutableState(
 
 	installed, err := stat(execPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return "missing", "The running antigravity-cli-daemon executable path is missing. Restore the installation before restarting the daemon.", staged
+		return executableStateMissing, "The running antigravity-cli-daemon executable path is missing. Restore the installation before restarting the daemon.", staged
 	}
 	if err != nil || !installed.Mode().IsRegular() {
 		return executableStateUnknown, "", staged
 	}
 	if !os.SameFile(running, installed) {
-		return "replaced", "The running antigravity-cli-daemon executable differs from its installed path. Call agy_restart_sync_daemon when idle to load the replacement.", staged
+		return executableStateReplaced, "The running antigravity-cli-daemon executable differs from its installed path. Call agy_restart_sync_daemon when idle to load the replacement.", staged
 	}
-	return "current", "", staged
+	return executableStateCurrent, "", staged
 }
